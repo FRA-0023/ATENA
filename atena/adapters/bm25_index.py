@@ -6,6 +6,7 @@ that dense embeddings tend to smooth out.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -117,10 +118,8 @@ class BM25Index:
             os.replace(temp_file, dest)
         finally:
             if temp_file and temp_file.exists():
-                try:
+                with contextlib.suppress(OSError):
                     temp_file.unlink()
-                except OSError:
-                    pass
 
     @classmethod
     def load(cls, path: str | Path, expected_fingerprint: str = "") -> BM25Index | None:

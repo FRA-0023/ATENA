@@ -5,22 +5,24 @@ with YAML frontmatter, preserving Obsidian Graph View wikilink formatting.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
 import tempfile
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import frontmatter
 
 from atena.domain.entities import (
+    UCM,
     ClusterProposal,
     ConsolidationState,
     ProposalState,
     Relation,
     RelationType,
-    UCM,
 )
 
 
@@ -124,10 +126,8 @@ class ObsidianVaultStorage:
             destination.write_text(content, encoding="utf-8")
         finally:
             if temp_file and temp_file.exists():
-                try:
+                with contextlib.suppress(Exception):
                     temp_file.unlink()
-                except Exception:
-                    pass
 
     def read_raw_notes(self) -> list[tuple[str, str]]:
         return []
@@ -288,19 +288,23 @@ class ObsidianVaultStorage:
             timestamp = datetime.fromtimestamp(file.stat().st_mtime)
 
         def _parse_list(field_name: str) -> list[str]:
-            val = post.get(field_name) or []
+            val: Any = post.get(field_name) or []
             if isinstance(val, str):
                 val = [val]
             return [str(v).replace("[[", "").replace("]]", "").strip() for v in val if str(v).strip()]
 
         categories_val = _parse_list("categories") or _parse_list("category") or _parse_list("cluster")
 
-        cons_raw = post.get("consolidation_state") or post.get("stato_consolidamento") or ConsolidationState.ALONE.value
-        prop_raw = post.get("proposal_state") or post.get("stato_proposta") or ProposalState.CONFIRMED.value
+        cons_raw = str(
+            post.get("consolidation_state") or post.get("stato_consolidamento") or ConsolidationState.ALONE.value
+        )
+        prop_raw = str(
+            post.get("proposal_state") or post.get("stato_proposta") or ProposalState.CONFIRMED.value
+        )
         origin_val = str(post.get("origin") or post.get("provenienza") or "obsidian-vault")
 
         relations_list: list[Relation] = []
-        raw_rels = post.get("relations") or post.get("relazioni") or []
+        raw_rels: Any = post.get("relations") or post.get("relazioni") or []
         for r in raw_rels:
             if not isinstance(r, dict):
                 continue
@@ -312,7 +316,7 @@ class ObsidianVaultStorage:
                 except ValueError:
                     continue
 
-        raw_proposals = post.get("proposed_clusters") or post.get("cluster_proposti") or []
+        raw_proposals: Any = post.get("proposed_clusters") or post.get("cluster_proposti") or []
         proposals: list[ClusterProposal] = []
         for p in raw_proposals:
             if isinstance(p, dict) and "cluster" in p and "score" in p:

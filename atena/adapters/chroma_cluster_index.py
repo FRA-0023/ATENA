@@ -6,6 +6,8 @@ document-level similarity aggregation for graph link calculation.
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import Sequence
 from typing import Any
 
 import chromadb
@@ -19,7 +21,7 @@ logger = get_logger(__name__)
 class ChromaClusterIndex:
     def __init__(self, db_path: str, collection_name: str = "ucm_chunks") -> None:
         client = chromadb.PersistentClient(path=db_path)
-        self._collection = client.get_or_create_collection(
+        self._collection: Any = client.get_or_create_collection(
             collection_name,
             metadata={"hnsw:space": "cosine"},
         )
@@ -30,7 +32,7 @@ class ChromaClusterIndex:
 
         results = self._collection.query(query_embeddings=[embedding], n_results=top_k)
         proposals: list[ClusterProposal] = []
-        for distance, meta in zip(results["distances"][0], results["metadatas"][0]):
+        for distance, meta in zip(results["distances"][0], results["metadatas"][0], strict=False):
             proposals.append(
                 ClusterProposal(cluster=meta.get("cluster", ""), score=round(1 - distance, 3))
             )
@@ -126,28 +128,24 @@ class ChromaClusterIndex:
         return None
 
     def remove(self, ucm_id: str) -> None:
-        try:
+        with contextlib.suppress(Exception):
             self._collection.delete(ids=[ucm_id])
-        except Exception:
-            pass
 
     def remove_by_ucm(self, ucm_id: str) -> None:
         """Delete both the document-level vector and all child chunks belonging to a UCM."""
         self.remove(ucm_id)
-        try:
+        with contextlib.suppress(Exception):
             self._collection.delete(where={"ucm_id": ucm_id})
-        except Exception:
-            pass
 
     @staticmethod
     def _format_query_hits(
-        ids: list[str],
-        distances: list[float],
-        metadatas: list[dict[str, Any] | None],
-        documents: list[str | None],
+        ids: Sequence[str],
+        distances: Sequence[float],
+        metadatas: Sequence[dict[str, Any] | None],
+        documents: Sequence[str | None],
     ) -> list[dict[str, Any]]:
         chunks_out: list[dict[str, Any]] = []
-        for cid, dist, meta, doc in zip(ids, distances, metadatas, documents):
+        for cid, dist, meta, doc in zip(ids, distances, metadatas, documents, strict=False):
             meta = meta or {}
             ucm_id = str(meta.get("ucm_id") or cid)
             chunks_out.append(
@@ -203,7 +201,7 @@ class ChromaClusterIndex:
 
         return [
             self._format_query_hits(ids, dists, metas, docs)
-            for ids, dists, metas, docs in zip(all_ids, all_distances, all_metadatas, all_documents)
+            for ids, dists, metas, docs in zip(all_ids, all_distances, all_metadatas, all_documents, strict=False)
         ]
 
     def find_similar_notes(self, embedding: list[float], top_k: int = 5) -> list[tuple[str, float]]:

@@ -6,9 +6,9 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
 
 from atena.adapters.chroma_cluster_index import ChromaClusterIndex
 from atena.adapters.json_state_manifest import JsonStateManifest

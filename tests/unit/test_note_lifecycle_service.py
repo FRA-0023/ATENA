@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from atena.adapters.json_state_manifest import JsonStateManifest
-from atena.domain.entities import NoteLifecycleState, UCM
+from atena.domain.entities import UCM, NoteLifecycleState
 from atena.services.note_lifecycle_service import NoteLifecycleService
 
 

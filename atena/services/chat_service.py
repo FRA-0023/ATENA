@@ -17,7 +17,7 @@ from typing import Any
 
 from atena.adapters.bm25_index import BM25Index, reciprocal_rank_fusion, tokenize
 from atena.adapters.logger import get_logger
-from atena.domain.entities import ConsolidationState, ProposalState, UCM
+from atena.domain.entities import UCM, ConsolidationState, ProposalState
 from atena.domain.ports import (
     ClusterIndex,
     EmbeddingProvider,

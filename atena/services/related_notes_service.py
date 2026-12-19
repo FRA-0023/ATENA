@@ -6,9 +6,9 @@ graph avoids echo-chamber clustering.
 
 from __future__ import annotations
 
-import os
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import frontmatter
 
@@ -69,13 +69,14 @@ class RelatedNotesService:
                 if not ucm_id:
                     continue
                 primary_domain = str(post.get("domain") or "").strip()
-                raw_all_cats = list(post.get("categories") or [])
+                raw_cats_field: Any = post.get("categories") or []
+                raw_all_cats = [raw_cats_field] if isinstance(raw_cats_field, str) else list(raw_cats_field)
                 if primary_domain:
                     cats = [primary_domain]
                     raw_all_cats.append(primary_domain)
                 else:
                     cats = [str(c).replace("[[", "").replace("]]", "").strip() for c in raw_all_cats[:1]]
-                weight = float(post.get("cognitive_weight", post.get("peso_cognitivo", 1.0)))
+                weight = float(str(post.get("cognitive_weight", post.get("peso_cognitivo", 1.0))))
                 if str(ucm_id) in id_to_note:
                     logger.warning("Duplicate id '%s' on '%s'; keeping earlier note.", ucm_id, p.name)
                     continue

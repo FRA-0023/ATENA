@@ -6,7 +6,6 @@ weight decay to unreferenced dormant or archived notes.
 
 from __future__ import annotations
 
-import os
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -17,7 +16,7 @@ import frontmatter
 
 from atena.adapters.logger import get_logger
 from atena.adapters.obsidian_vault_storage import ObsidianVaultStorage
-from atena.domain.entities import NoteLifecycleState, UCM
+from atena.domain.entities import UCM, NoteLifecycleState
 from atena.domain.ports import ClusterIndex, StateManifest, VaultStorage
 
 logger = get_logger(__name__)
@@ -70,7 +69,7 @@ class NoteLifecycleService:
                 # Count outbound wikilinks across frontmatter and body as inbound citations on targets
                 targets: set[str] = set()
                 for field_key in ("related", "projects", "courses", "extends", "implements", "prerequisite", "derived_from", "leads_to"):
-                    vals = post.get(field_key) or []
+                    vals: Any = post.get(field_key) or []
                     if isinstance(vals, str):
                         vals = [vals]
                     for v in vals:
@@ -89,7 +88,7 @@ class NoteLifecycleService:
                 logger.warning("Lifecycle scan skipped '%s': %s", p.name, exc)
 
         now = datetime.now()
-        for stem_lower, (path, post, raw_text) in note_map.items():
+        for stem_lower, (path, post, _raw_text) in note_map.items():
             report.total += 1
             ucm_id = post.get("id")
             if not ucm_id:

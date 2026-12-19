@@ -6,11 +6,11 @@ assigns UCM IDs where missing, and indexes Parent-Child chunks into the fresh ve
 
 from __future__ import annotations
 
-import os
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import frontmatter
 
@@ -79,7 +79,9 @@ class MigrationService:
                     if p != self._vault_dir and p.name not in ("Knowledge", "Knowledge Base")
                 ]
 
-                facets = self._taxonomy.infer_facets(post.content, raw_cats, rel_parents)
+                raw_cats_val: Any = raw_cats
+                raw_cats_list: list[str] = [raw_cats_val] if isinstance(raw_cats_val, str) else list(raw_cats_val)
+                facets = self._taxonomy.infer_facets(post.content, raw_cats_list, rel_parents)
                 post["domain"] = facets.domain
                 post["type"] = facets.doc_type
                 post["source"] = facets.source_channel

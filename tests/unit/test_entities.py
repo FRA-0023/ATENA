@@ -4,7 +4,7 @@ from datetime import datetime
 
 import pytest
 
-from atena.domain.entities import ClusterProposal, ProposalState, UCM
+from atena.domain.entities import UCM, ClusterProposal, ProposalState
 
 
 def test_ucm_cannot_confirm_without_clusters() -> None:

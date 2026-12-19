@@ -6,12 +6,13 @@ chunk embeddings in ChromaDB, normalizes facet metadata, and regenerates Obsidia
 
 from __future__ import annotations
 
-import os
+import contextlib
 import re
 import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import frontmatter
 
@@ -111,9 +112,8 @@ class VaultSyncService:
                 logger.error("Failed reading/parsing YAML in %s: %s", rel_path, exc)
                 continue
 
-            raw_cats = post.get("categories") or post.get("category") or post.get("cluster") or []
-            if isinstance(raw_cats, str):
-                raw_cats = [raw_cats]
+            raw_cats_val: Any = post.get("categories") or post.get("category") or post.get("cluster") or []
+            raw_cats: list[str] = [raw_cats_val] if isinstance(raw_cats_val, str) else list(raw_cats_val)
 
             rel_parents = [
                 p.name
@@ -157,11 +157,11 @@ class VaultSyncService:
 
             projects_pure, courses_pure = self._taxonomy.extract_projects_and_courses(
                 rel_parents,
-                post.metadata.get("projects") or [],
-                post.metadata.get("courses") or [],
+                list(post.metadata.get("projects") or []),  # type: ignore[arg-type]
+                list(post.metadata.get("courses") or []),  # type: ignore[arg-type]
             )
 
-            related_raw = post.metadata.get("related") or []
+            related_raw: Any = post.metadata.get("related") or []
             if isinstance(related_raw, str):
                 related_raw = [related_raw]
             related_pure = [
@@ -171,13 +171,14 @@ class VaultSyncService:
             ]
 
             inline_structural = self._extract_inline_structural_tags(post.content)
+            raw_existing_tags: Any = post.metadata.get("tags")
             system_tags = self._build_system_tags(
                 rel_path=rel_path,
                 rel_parents=rel_parents,
                 courses=courses_pure,
                 projects=projects_pure,
                 doc_type=facets.doc_type,
-                existing_tags=post.metadata.get("tags"),
+                existing_tags=raw_existing_tags,
                 extra_tags=inline_structural,
             )
 
@@ -256,7 +257,7 @@ class VaultSyncService:
                 if chunks and hasattr(self._cluster_index, "register_chunks"):
                     self._cluster_index.register_chunks(chunks, chunk_embeddings)
                 elif chunk_embeddings:
-                    weight_val = float(post.get("cognitive_weight", post.get("peso_cognitivo", 1.0)))
+                    weight_val = float(str(post.get("cognitive_weight", post.get("peso_cognitivo", 1.0))))
                     state_val = str(post.get("lifecycle_state", post.get("stato_vita", "attiva")))
                     self._cluster_index.update(
                         ucm_id,
@@ -289,12 +290,12 @@ class VaultSyncService:
         all_manifest = self._manifest.list_all()
         for rel_path, info in list(all_manifest.items()):
             if rel_path not in files_on_disk:
-                ucm_id = info.get("ucm_id")
-                if ucm_id:
+                ucm_id_val = str(info.get("ucm_id") or "")
+                if ucm_id_val:
                     if hasattr(self._cluster_index, "remove_by_ucm"):
-                        self._cluster_index.remove_by_ucm(ucm_id)
+                        self._cluster_index.remove_by_ucm(ucm_id_val)
                     else:
-                        self._cluster_index.remove(ucm_id)
+                        self._cluster_index.remove(ucm_id_val)
                 self._manifest.remove_entry(rel_path)
                 report.removed += 1
                 logger.info("Removed deleted note from index: %s", rel_path)
@@ -351,10 +352,8 @@ class VaultSyncService:
         for existing_file in categories_dir.glob("*.md"):
             if existing_file.stem not in valid_cats:
                 logger.info("Removing obsolete category hub: %s", existing_file.name)
-                try:
+                with contextlib.suppress(Exception):
                     existing_file.unlink()
-                except Exception:
-                    pass
 
         for cat_name, note_set in category_map.items():
             if not cat_name or cat_name in ("Categories", "Knowledge"):

@@ -3,7 +3,7 @@
 from datetime import datetime
 from unittest.mock import MagicMock
 
-from atena.domain.entities import ConsolidationState, ProposalState, UCM
+from atena.domain.entities import UCM, ConsolidationState, ProposalState
 from atena.services.chat_service import ChatService
 
 

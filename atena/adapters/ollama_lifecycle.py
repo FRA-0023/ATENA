@@ -6,6 +6,7 @@ and terminates child llama-server processes on exit via a Win32 Job Object.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import time
@@ -144,15 +145,11 @@ def stop_ollama(proc: subprocess.Popen | None, job_handle: int | None = None) ->
             proc.terminate()
             proc.wait(timeout=5)
         except Exception:
-            try:
+            with contextlib.suppress(Exception):
                 proc.kill()
-            except Exception:
-                pass
     if job_handle is not None and os.name == "nt":
-        try:
+        with contextlib.suppress(Exception):
             kernel32.CloseHandle(job_handle)
-        except Exception:
-            pass
 
 
 class OllamaManager:

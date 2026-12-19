@@ -30,12 +30,10 @@ jobs:
       - name: Syntax check
         run: python -m compileall -q atena api.py atena_cli.py sync_vault.py migrate_vault.py recalculate_related.py manage_lifecycle.py lint_vault.py
 
-      - name: Lint (advisory)
-        continue-on-error: true
+      - name: Lint
         run: ruff check .
 
-      - name: Typecheck (advisory)
-        continue-on-error: true
+      - name: Typecheck
         run: mypy atena api.py atena_cli.py
 
       - name: Run unit tests

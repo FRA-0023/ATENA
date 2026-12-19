@@ -8,11 +8,11 @@ Audits the Obsidian Vault for:
 
 from __future__ import annotations
 
-import os
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
+from typing import Any
 
 import frontmatter
 
@@ -154,7 +154,7 @@ class LinterService:
                     links.add(target)
 
             for field_key in ("related", "projects", "courses", "extends", "contradicts", "implements", "prerequisite"):
-                vals = post.get(field_key) or []
+                vals: Any = post.get(field_key) or []
                 if isinstance(vals, str):
                     vals = [vals]
                 for v in vals:
@@ -171,7 +171,7 @@ class LinterService:
                     dangling_map.setdefault(target, set()).add(stem)
 
             # Audit Decision Ledger notes
-            tags = post.get("tags") or []
+            tags: Any = post.get("tags") or []
             if isinstance(tags, str):
                 tags = [tags]
             if "decision" in tags or "Decisions" in rel_path:

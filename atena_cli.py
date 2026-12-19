@@ -10,12 +10,14 @@ Deterministic command-line interface for AI agents, MCP tools, and terminal work
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
 import uuid
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from atena.adapters.bm25_index import BM25Index, reciprocal_rank_fusion
 from atena.adapters.chroma_cluster_index import ChromaClusterIndex
@@ -24,7 +26,7 @@ from atena.adapters.obsidian_vault_storage import ObsidianVaultStorage
 from atena.adapters.ollama_embeddings import OllamaEmbeddingProvider
 from atena.adapters.ollama_lifecycle import OllamaManager
 from atena.config import load_config
-from atena.domain.entities import ConsolidationState, ProposalState, UCM
+from atena.domain.entities import UCM, ConsolidationState, ProposalState
 from atena.services.chunking_service import ChunkingService
 from atena.services.decision_service import DecisionService
 from atena.services.linter_service import LinterService
@@ -297,10 +299,8 @@ def cmd_reflect(friction: str, save: bool = False, title: str | None = None, as_
 
 def main() -> None:
     if sys.stdout.encoding != "utf-8":
-        try:
-            sys.stdout.reconfigure(encoding="utf-8")
-        except Exception:
-            pass
+        with contextlib.suppress(Exception):
+            sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
 
     parser = argparse.ArgumentParser(description="ATENA Unified CLI")
     subparsers = parser.add_subparsers(dest="command", help="Command to execute")
@@ -404,7 +404,7 @@ def main() -> None:
         from atena.adapters.ollama_llm import OllamaLLMAdapter
         from atena.services.relation_inference_service import RelationInferenceService
 
-        llm_provider = None
+        llm_provider: Any = None
         use_ollama_llm = args.provider == "ollama"
         if args.provider in ("auto", "gemini"):
             gemini = GeminiLLMAdapter(model_name=args.gemini_model, min_interval_seconds=4.2)

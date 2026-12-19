@@ -9,9 +9,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -23,8 +24,8 @@ def _file_lock(lock_path: Path, timeout: float = 10.0):
     start_time = time.time()
     while True:
         try:
-            lock_file = open(lock_path, "a+b")
-            if os.name == "nt":
+            lock_file = open(lock_path, "a+b")  # noqa: SIM115
+            if sys.platform == "win32":
                 import msvcrt
 
                 msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
@@ -33,12 +34,10 @@ def _file_lock(lock_path: Path, timeout: float = 10.0):
 
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             break
-        except (IOError, OSError):
+        except OSError:
             if lock_file:
-                try:
+                with suppress(Exception):
                     lock_file.close()
-                except Exception:
-                    pass
                 lock_file = None
             if time.time() - start_time >= timeout:
                 break
@@ -48,7 +47,7 @@ def _file_lock(lock_path: Path, timeout: float = 10.0):
     finally:
         if lock_file:
             try:
-                if os.name == "nt":
+                if sys.platform == "win32":
                     import msvcrt
 
                     msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
@@ -107,10 +106,8 @@ class JsonStateManifest:
                 self._path.write_text(text, encoding="utf-8")
             finally:
                 if temp_file and temp_file.exists():
-                    try:
+                    with suppress(Exception):
                         temp_file.unlink()
-                    except Exception:
-                        pass
 
     @staticmethod
     def compute_hash(text: str) -> str:

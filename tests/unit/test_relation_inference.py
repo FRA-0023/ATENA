@@ -4,7 +4,7 @@ from datetime import datetime
 from pathlib import Path
 
 from atena.adapters.obsidian_vault_storage import ObsidianVaultStorage
-from atena.domain.entities import ConsolidationState, ProposalState, UCM
+from atena.domain.entities import UCM, ConsolidationState, ProposalState
 from atena.services.relation_inference_service import RelationInferenceService
 
 

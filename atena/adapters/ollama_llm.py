@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
+from typing import Any, Literal
 
 import ollama
 
@@ -29,26 +31,21 @@ class OllamaLLMAdapter(LLMProvider):
         self._keep_alive = keep_alive if keep_alive is not None else os.getenv("OLLAMA_KEEP_ALIVE", "5m")
         self._format_json = format_json
         self._think = think
-        self._options = options
+        self._options: Mapping[str, Any] | None = options
 
     def generate(self, prompt: str, system_instruction: str = "") -> str:
-        kwargs: dict[str, object] = {
-            "model": self.model_name,
-            "prompt": prompt,
-            "stream": False,
-            "keep_alive": self._keep_alive,
-        }
-        if system_instruction:
-            kwargs["system"] = system_instruction
-        if self._format_json:
-            kwargs["format"] = "json"
-        if self._think is not None:
-            kwargs["think"] = self._think
-        if self._options:
-            kwargs["options"] = self._options
-
+        fmt: Literal["json"] | None = "json" if self._format_json else None
         try:
-            response = self._client.generate(**kwargs)
+            response = self._client.generate(
+                model=self.model_name,
+                prompt=prompt,
+                system=system_instruction,
+                stream=False,
+                keep_alive=self._keep_alive,
+                format=fmt,
+                think=self._think,
+                options=self._options,
+            )
             return str(response.get("response", "") or "")
         except Exception as exc:
             safe_exc = redact_secrets(str(exc))

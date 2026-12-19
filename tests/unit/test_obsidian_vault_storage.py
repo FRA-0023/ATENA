@@ -4,7 +4,7 @@ from datetime import datetime
 from pathlib import Path
 
 from atena.adapters.obsidian_vault_storage import ObsidianVaultStorage
-from atena.domain.entities import ConsolidationState, ProposalState, UCM
+from atena.domain.entities import UCM, ConsolidationState, ProposalState
 
 
 def test_save_and_reload_ucm_with_facets_and_typed_edges(tmp_path: Path) -> None:

@@ -10,7 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Protocol
 
-from atena.domain.entities import ChunkRecord, ClusterProposal, UCM
+from atena.domain.entities import UCM, ChunkRecord, ClusterProposal
 
 
 class EmbeddingProvider(Protocol):
@@ -107,6 +107,9 @@ class StateManifest(Protocol):
 
 class VaultStorage(Protocol):
     """Persistence interface for reading and writing UCM markdown notes in Obsidian."""
+
+    @property
+    def vault_dir(self) -> Path: ...
 
     def read_raw_notes(self) -> list[tuple[str, str]]: ...
 

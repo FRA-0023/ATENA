@@ -10,21 +10,21 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 
-class ConsolidationState(str, Enum):
+class ConsolidationState(StrEnum):
     ALONE = "alone"
     CORE = "nucleo"
 
 
-class ProposalState(str, Enum):
+class ProposalState(StrEnum):
     PENDING = "da-confermare"
     CONFIRMED = "confermata"
 
 
-class RelationType(str, Enum):
+class RelationType(StrEnum):
     EXTENDS = "extends"
     CONTRADICTS = "contradicts"
     IMPLEMENTS = "implements"
@@ -35,13 +35,13 @@ class RelationType(str, Enum):
     RELATED = "related"
 
 
-class NoteLifecycleState(str, Enum):
+class NoteLifecycleState(StrEnum):
     ACTIVE = "attiva"
     DORMANT = "dormiente"
     ARCHIVED = "archiviata"
 
 
-class EpistemicType(str, Enum):
+class EpistemicType(StrEnum):
     FACT = "fatto"
     ESTIMATE = "stima"
     HYPOTHESIS = "ipotesi"
@@ -112,6 +112,7 @@ class UCM:
     relations: list[Relation] = field(default_factory=list)
     cognitive_weight: float = 1.0
     lifecycle_state: NoteLifecycleState = NoteLifecycleState.ACTIVE
+    raw_post: Any = field(default=None, repr=False, compare=False)
 
     def extract_wikilinks_and_topics(self) -> list[str]:
         """Extract semantic wikilinks and hashtags while filtering out media assets and placeholders."""
@@ -129,11 +130,12 @@ class UCM:
             ):
                 concepts.add(concept)
         for h in hashtags:
-            if h.lower() not in ("header", "title", "toc", "hub"):
-                if not re.match(r"^(image|untitled)[_\-\d]*$", h, re.IGNORECASE) and not re.search(
-                    r"\.(png|jpg|jpeg|gif)$", h, re.IGNORECASE
-                ):
-                    concepts.add(h)
+            if (
+                h.lower() not in ("header", "title", "toc", "hub")
+                and not re.match(r"^(image|untitled)[_\-\d]*$", h, re.IGNORECASE)
+                and not re.search(r"\.(png|jpg|jpeg|gif)$", h, re.IGNORECASE)
+            ):
+                concepts.add(h)
         return sorted(concepts)
 
     def generate_obsidian_tags(self) -> list[str]:
@@ -145,9 +147,14 @@ class UCM:
         ]
         for t in self.topics + self.extract_wikilinks_and_topics():
             tag_slug = re.sub(r"[^\w-]", "", t.lower().replace(" ", "-")).strip("-")
-            if tag_slug and len(tag_slug) > 2 and tag_slug not in cat_slugs:
-                if not re.search(r"(png|jpg|jpeg|gif|untitled)", tag_slug) and not tag_slug.startswith("image"):
-                    tags_set.add(tag_slug)
+            if (
+                tag_slug
+                and len(tag_slug) > 2
+                and tag_slug not in cat_slugs
+                and not re.search(r"(png|jpg|jpeg|gif|untitled)", tag_slug)
+                and not tag_slug.startswith("image")
+            ):
+                tags_set.add(tag_slug)
         return sorted(tags_set)
 
     def is_confirmed(self) -> bool:

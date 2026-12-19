@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from atena.adapters.logger import get_logger
-from atena.domain.entities import ConsolidationState, ProposalState, UCM
+from atena.domain.entities import UCM, ConsolidationState, ProposalState
 from atena.domain.ports import ClusterIndex, EmbeddingProvider, LLMProvider, VaultStorage
 
 logger = get_logger("JournalService")
