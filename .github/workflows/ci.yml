@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Syntax check
+        run: python -m compileall -q atena api.py atena_cli.py sync_vault.py migrate_vault.py recalculate_related.py manage_lifecycle.py lint_vault.py
+
+      - name: Lint (advisory)
+        continue-on-error: true
+        run: ruff check .
+
+      - name: Typecheck (advisory)
+        continue-on-error: true
+        run: mypy atena api.py atena_cli.py
+
+      - name: Run unit tests
+        run: pytest -q --tb=short
