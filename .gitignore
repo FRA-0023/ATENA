@@ -1,0 +1,53 @@
+# Virtual Environments
+.venv/
+venv/
+env/
+ENV/
+
+# Python Cache & Bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Local Data & ChromaDB Vector Database (Isolated from Git)
+data/
+vault/
+.chroma/
+*.sqlite3
+*.db
+chroma.sqlite3
+*.lock
+
+# Test & Coverage Caches
+.pytest_cache/
+.coverage
+htmlcov/
+.hypothesis/
+
+# Environment & Local Overrides
+.env
+config.local.yaml
+CONTEXT.*
+
+# Agent skills & local runtime artifacts
+.agents/
+scratch/
+ingesta_antigravity.py
+test_chat.py
+
+# IDE / Editor Files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS / System Files
+Thumbs.db
+Desktop.ini
+desktop.ini
+.DS_Store
+ehthumbs.db
+
+# Logs
+*.log
