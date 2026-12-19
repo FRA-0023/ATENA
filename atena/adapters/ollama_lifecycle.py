@@ -112,7 +112,7 @@ def start_ollama(timeout_seconds: float = 30.0) -> tuple[subprocess.Popen | None
     env.setdefault("OLLAMA_NUM_PARALLEL", str(config.get("ollama_num_parallel", 1)))
     env.setdefault("OLLAMA_KEEP_ALIVE", str(config.get("ollama_keep_alive", "5m")))
 
-    creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
     try:
         proc = subprocess.Popen(
             ["ollama", "serve"],
@@ -148,7 +148,7 @@ def stop_ollama(proc: subprocess.Popen | None, job_handle: int | None = None) ->
         except Exception:
             with contextlib.suppress(Exception):
                 proc.kill()
-    if job_handle is not None and os.name == "nt":
+    if job_handle is not None and sys.platform == "win32":
         with contextlib.suppress(Exception):
             kernel32.CloseHandle(job_handle)
 
