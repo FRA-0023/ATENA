@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import os
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -18,7 +19,7 @@ from atena.config import load_config
 
 _OLLAMA_URL = "http://localhost:11434"
 
-if os.name == "nt":
+if sys.platform == "win32":
     import ctypes
     from ctypes import wintypes
 
@@ -111,7 +112,7 @@ def start_ollama(timeout_seconds: float = 30.0) -> tuple[subprocess.Popen | None
     env.setdefault("OLLAMA_NUM_PARALLEL", str(config.get("ollama_num_parallel", 1)))
     env.setdefault("OLLAMA_KEEP_ALIVE", str(config.get("ollama_keep_alive", "5m")))
 
-    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     try:
         proc = subprocess.Popen(
             ["ollama", "serve"],
