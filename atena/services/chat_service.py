@@ -10,6 +10,7 @@ Implements a two-stage retrieval pipeline:
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -40,6 +41,18 @@ EDGE_PRIORITY: dict[str, int] = {
     "project": 2,
     "related": 1,
 }
+
+# Bilingual cues detecting operational status queries where live `type: project` cards should outrank older logs
+_PROJECT_STATUS_PATTERN = re.compile(
+    r"\b("
+    r"a che punto|stato(?: attuale| del progetto| di)?|blocc(?:hi|o)|"
+    r"prossim[oa] (?:passo|azione|step)|milestone|avanzamento|aggiornament[oi]|"
+    r"status|current state|next step|blockers?|progress"
+    r")\b",
+    re.IGNORECASE,
+)
+
+PROJECT_BOOST_FACTOR = 1.35
 
 
 class ChatService:
@@ -270,6 +283,11 @@ class ChatService:
         if not fused_candidates:
             return "", []
 
+        if self._is_project_status_query(user_query):
+            fused_candidates = self._boost_project_candidates(
+                fused_candidates, chunk_pool, ucm_by_id
+            )
+
         # Stage 2: Precision Reranking on top-20 fused candidates with per-note diversity cap
         candidate_ids: list[str]
         if self.enable_rerank and self.reranker is not None and chunk_pool:
@@ -372,6 +390,33 @@ class ChatService:
             logger.warning("Proactive decision check skipped: %s", exc)
 
         return "\n\n".join(context_parts), source_files
+
+    @staticmethod
+    def _is_project_status_query(query: str) -> bool:
+        """Detect queries asking for current state, blockers, or next actions."""
+        return bool(_PROJECT_STATUS_PATTERN.search(query))
+
+    @staticmethod
+    def _boost_project_candidates(
+        candidates: list[tuple[str, float]],
+        chunk_pool: dict[str, dict[str, Any]],
+        ucm_by_id: dict[str, UCM],
+        boost_factor: float = PROJECT_BOOST_FACTOR,
+    ) -> list[tuple[str, float]]:
+        """
+        Soft-boost `type: project` candidates in RRF ranking so live state cards surface first
+        while preserving older logs and decisions as fallback context when no project card exists.
+        """
+        boosted: list[tuple[str, float]] = []
+        for cid, score in candidates:
+            info = chunk_pool.get(cid, {})
+            ucm_id = info.get("ucm_id", cid)
+            ucm = ucm_by_id.get(ucm_id)
+            doc_type = ucm.doc_type if ucm else info.get("metadata", {}).get("type", "")
+            adjusted = score * boost_factor if doc_type == "project" else score
+            boosted.append((cid, adjusted))
+        boosted.sort(key=lambda item: item[1], reverse=True)
+        return boosted
 
     @staticmethod
     def _select_diverse_chunks(

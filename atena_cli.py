@@ -357,7 +357,7 @@ def main() -> None:
     p_infer.add_argument(
         "--gemini-model",
         type=str,
-        default="gemini-2.5-flash-lite",
+        default="gemini-3.5-flash-lite",
         help="Gemini model name when using GeminiLLMAdapter.",
     )
     p_infer.add_argument(
@@ -405,15 +405,12 @@ def main() -> None:
         from atena.services.relation_inference_service import RelationInferenceService
 
         llm_provider: Any = None
-        use_ollama_llm = args.provider == "ollama"
         if args.provider in ("auto", "gemini"):
             gemini = GeminiLLMAdapter(model_name=args.gemini_model, min_interval_seconds=4.2)
             if gemini.client is not None:
                 llm_provider = gemini
             elif args.provider == "gemini":
                 raise RuntimeError("GEMINI_API_KEY missing in .env for --provider gemini.")
-            else:
-                use_ollama_llm = True
 
         if llm_provider is None:
             llm_provider = OllamaLLMAdapter(
@@ -433,10 +430,9 @@ def main() -> None:
         print(
             f"Running typed edge inference (filter: '{args.dir}', start: {args.start_index}, provider: '{type(llm_provider).__name__}')..."
         )
-        if use_ollama_llm:
-            with OllamaManager():
-                results = svc.infer_vault_relations(directory_filter=args.dir, start_index=args.start_index)
-        else:
+        # Always wrap infer_vault_relations in OllamaManager because uncached
+        # note embeddings rely on Ollama even when Gemini classifies edges.
+        with OllamaManager():
             results = svc.infer_vault_relations(directory_filter=args.dir, start_index=args.start_index)
         print(json.dumps(results, indent=2, ensure_ascii=False))
     else:

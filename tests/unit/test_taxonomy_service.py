@@ -67,3 +67,85 @@ def test_infer_facets_supports_italian_keywords() -> None:
         rel_parents=["Knowledge", "Reading List"],
     )
     assert facets.domain == "Business & Strategy"
+
+
+def test_infer_facets_level1_embeddings_skips_llm_when_confident() -> None:
+    from unittest.mock import MagicMock
+
+    from atena.domain.entities import ClusterProposal
+
+    svc = TaxonomyService()
+    emb = MagicMock()
+    emb.embed.return_value = [0.1, 0.2, 0.3]
+    idx = MagicMock()
+    idx.propose_clusters.return_value = [
+        ClusterProposal(cluster="Artificial Intelligence & ML", score=0.84),
+        ClusterProposal(cluster="Cognitive Sciences & Growth", score=0.52),
+    ]
+    llm = MagicMock()
+
+    facets = svc.infer_facets(
+        content="This paper focuses on representation learning for text summarization.",
+        raw_categories=[],
+        rel_parents=[],
+        llm=llm,
+        embedding_provider=emb,
+        cluster_index=idx,
+    )
+    assert facets.domain == "Artificial Intelligence & ML"
+    assert facets.categories == ["Artificial Intelligence & ML"]
+    llm.generate.assert_not_called()
+
+
+def test_infer_facets_level2_llm_tiebreaks_ambiguous_embeddings() -> None:
+    from unittest.mock import MagicMock
+
+    from atena.domain.entities import ClusterProposal
+
+    svc = TaxonomyService()
+    emb = MagicMock()
+    emb.embed.return_value = [0.1, 0.2, 0.3]
+    idx = MagicMock()
+    idx.propose_clusters.return_value = [
+        ClusterProposal(cluster="Data Science & Analytics", score=0.66),
+        ClusterProposal(cluster="Artificial Intelligence & ML", score=0.64),
+    ]
+    llm = MagicMock()
+    llm.generate.return_value = '{"domain": "Artificial Intelligence & ML"}'
+
+    facets = svc.infer_facets(
+        content="Hybrid retrieval with dense embeddings and neural rerankers.",
+        raw_categories=[],
+        rel_parents=[],
+        llm=llm,
+        embedding_provider=emb,
+        cluster_index=idx,
+    )
+    assert facets.domain == "Artificial Intelligence & ML"
+    assert "Data Science & Analytics" in facets.categories
+    llm.generate.assert_called_once()
+
+
+def test_infer_facets_respects_domain_locked_metadata() -> None:
+    from unittest.mock import MagicMock
+
+    svc = TaxonomyService()
+    emb = MagicMock()
+    idx = MagicMock()
+    llm = MagicMock()
+
+    facets = svc.infer_facets(
+        content="Focus on discipline and learning in neural networks.",
+        raw_categories=["[[Artificial Intelligence & ML]]", "[[Data Science & Analytics]]"],
+        rel_parents=[],
+        explicit_domain="Artificial Intelligence & ML",
+        embedding_provider=emb,
+        cluster_index=idx,
+        llm=llm,
+        domain_locked=True,
+    )
+    assert facets.domain == "Artificial Intelligence & ML"
+    assert facets.categories == ["Artificial Intelligence & ML", "Data Science & Analytics"]
+    emb.embed.assert_not_called()
+    idx.propose_clusters.assert_not_called()
+    llm.generate.assert_not_called()

@@ -124,6 +124,18 @@ def main() -> None:
         embeddings = OllamaEmbeddingProvider(model=config.get("embedding_model", "bge-m3"))
         cluster_index = ChromaClusterIndex(db_path=chroma_dir, collection_name=collection)
 
+        llm = None
+        if os.getenv("GEMINI_API_KEY"):
+            try:
+                from atena.adapters.gemini_llm import GeminiLLMAdapter
+
+                llm = GeminiLLMAdapter(
+                    model_name=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+                    min_interval_seconds=4.2,
+                )
+            except Exception as exc:
+                logger.warning("Gemini tie-breaker disabled for sync_vault (%s).", exc)
+
         logger.info("Initializing sync_vault (loading Ollama and ChromaDB)...")
         with OllamaManager():
             logger.info("OllamaManager ready, starting VaultSyncService.")
@@ -132,6 +144,7 @@ def main() -> None:
                 manifest=manifest,
                 embeddings=embeddings,
                 cluster_index=cluster_index,
+                llm=llm,
             )
             report = service.sync_vault()
             if report.updated > 0 or report.removed > 0:
@@ -142,6 +155,7 @@ def main() -> None:
                     manifest=manifest,
                     max_related=int(config.get("max_related", 3)),
                     min_score=float(config.get("min_similarity_score", 0.58)),
+                    llm_provider=llm,
                 )
                 rel_counts = related_service.recalculate_all()
                 logger.info(

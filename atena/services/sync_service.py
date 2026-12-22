@@ -19,7 +19,7 @@ import frontmatter
 from atena.adapters.json_state_manifest import JsonStateManifest
 from atena.adapters.logger import get_logger
 from atena.adapters.obsidian_vault_storage import ObsidianVaultStorage
-from atena.domain.ports import ClusterIndex, EmbeddingProvider, VaultStorage
+from atena.domain.ports import ClusterIndex, EmbeddingProvider, LLMProvider, VaultStorage
 from atena.services.chunking_service import ChunkingService
 from atena.services.taxonomy_service import TaxonomyService
 
@@ -60,6 +60,7 @@ class VaultSyncService:
         chunker: ChunkingService | None = None,
         taxonomy: TaxonomyService | None = None,
         vault_storage: VaultStorage | None = None,
+        llm: LLMProvider | None = None,
     ) -> None:
         self._vault_dir = Path(vault_dir)
         self._manifest = manifest
@@ -68,6 +69,7 @@ class VaultSyncService:
         self._chunker = chunker or ChunkingService()
         self._taxonomy = taxonomy or TaxonomyService()
         self._vault_storage = vault_storage or ObsidianVaultStorage(vault_dir)
+        self._llm = llm
 
     def sync_vault(self) -> SyncReport:
         report = SyncReport()
@@ -122,11 +124,18 @@ class VaultSyncService:
             ]
 
             explicit_domain = str(post.get("domain") or "").strip() or None
+            domain_locked = bool(
+                post.get("domain_locked") or str(post.get("proposal_state") or "").strip().lower() == "confermata"
+            )
             facets = self._taxonomy.infer_facets(
                 post.content,
                 raw_cats,
                 rel_parents,
+                llm=self._llm,
                 explicit_domain=explicit_domain,
+                embedding_provider=self._embeddings,
+                cluster_index=self._cluster_index,
+                domain_locked=domain_locked,
             )
             if "Knowledge/Categories" in rel_path:
                 hub_domain = self._taxonomy.normalize_categories([file_path.stem], [])[0]
