@@ -31,7 +31,7 @@ def _single_instance_lock(lock_path: Path) -> Iterator[bool]:
     handle = lock_path.open("a+b")
     locked = False
     try:
-        if os.name == "nt":
+        if sys.platform == "win32":
             import msvcrt
 
             handle.seek(0)
@@ -39,7 +39,7 @@ def _single_instance_lock(lock_path: Path) -> Iterator[bool]:
         else:
             import fcntl
 
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)  # type: ignore[attr-defined]
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         locked = True
     except OSError:
         handle.close()
@@ -51,7 +51,7 @@ def _single_instance_lock(lock_path: Path) -> Iterator[bool]:
     finally:
         if locked:
             try:
-                if os.name == "nt":
+                if sys.platform == "win32":
                     import msvcrt
 
                     handle.seek(0)
@@ -59,7 +59,7 @@ def _single_instance_lock(lock_path: Path) -> Iterator[bool]:
                 else:
                     import fcntl
 
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)  # type: ignore[attr-defined]
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
             except OSError:
                 pass
         handle.close()
@@ -79,7 +79,7 @@ def _sync_notion_sources(vault_dir: str) -> None:
     python_bin = shutil.which("python") or sys.executable
     target_override = os.getenv("NOTION_SYNC_TARGET_DIR", "").strip()
     target_dir = Path(target_override) if target_override else Path(vault_dir) / "Knowledge" / "Inbox"
-    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
     try:
         res = subprocess.run(
             [
