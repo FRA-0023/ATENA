@@ -29,7 +29,7 @@ from atena.config import load_config
 from atena.domain.entities import UCM, ConsolidationState, ProposalState
 from atena.services.chunking_service import ChunkingService
 from atena.services.decision_service import DecisionService
-from atena.services.linter_service import LinterService
+from atena.services.linter_service import LinterService, evaluate_freshness_warning
 from atena.services.related_notes_service import RelatedNotesService
 
 
@@ -99,17 +99,23 @@ def cmd_search(query: str, top_k: int = 5, as_json: bool = False, hybrid: bool =
         try:
             ucm = vault_storage.load_ucm(ucm_id)
             title = ucm.suggest_filename()
-            output.append(
-                {
-                    "ucm_id": ucm_id,
-                    "note_title": title,
-                    "matched_section": info.get("parent_heading", title),
-                    "score": round(score, 4),
-                    "domain": ucm.domain,
-                    "categories": ucm.cluster,
-                    "preview": info.get("parent_content", ucm.content)[:300].strip().replace("\n", " ") + "...",
-                }
-            )
+            fresh_warn = None
+            if ucm.raw_post is not None:
+                fw = evaluate_freshness_warning(ucm.raw_post)
+                if fw is not None:
+                    fresh_warn = f"[{fw[0]}] {fw[1]}"
+            item: dict[str, Any] = {
+                "ucm_id": ucm_id,
+                "note_title": title,
+                "matched_section": info.get("parent_heading", title),
+                "score": round(score, 4),
+                "domain": ucm.domain,
+                "categories": ucm.cluster,
+                "preview": info.get("parent_content", ucm.content)[:300].strip().replace("\n", " ") + "...",
+            }
+            if fresh_warn:
+                item["freshness_warning"] = fresh_warn
+            output.append(item)
         except Exception:
             continue
         if len(output) >= top_k:
@@ -121,6 +127,8 @@ def cmd_search(query: str, top_k: int = 5, as_json: bool = False, hybrid: bool =
         print(f"=== ATENA Hybrid Search Results for '{query}' ===")
         for res in output:
             print(f"- [[{res['note_title']}]] > {res['matched_section']} (Score: {res['score']})")
+            if res.get("freshness_warning"):
+                print(f"  [FRESHNESS WARNING] {res['freshness_warning']}")
             print(f"  Domain: {res['domain']} | Categories: {res['categories']}")
             print(f"  Excerpt: {res['preview']}\n")
 
@@ -201,6 +209,9 @@ def cmd_decide(
     kill_switch: str | None = None,
     review_date: str | None = None,
     review_days: int = 90,
+    action_status: str = "pending",
+    derived_from: list[str] | None = None,
+    projects: list[str] | None = None,
     as_json: bool = False,
 ) -> None:
     _config, vault_dir, _emb, _idx, storage = get_components()
@@ -215,6 +226,9 @@ def cmd_decide(
         kill_switch=kill_switch,
         review_date=review_date,
         review_days=review_days,
+        action_status=action_status,
+        derived_from=derived_from,
+        projects=projects,
     )
     if as_json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -227,6 +241,7 @@ def cmd_post_mortem(
     outcome: str,
     learning: str,
     new_state: str = "validated",
+    action_status: str | None = None,
     as_json: bool = False,
 ) -> None:
     _config, vault_dir, _emb, _idx, storage = get_components()
@@ -236,6 +251,7 @@ def cmd_post_mortem(
         outcome=outcome,
         learning=learning,
         new_state=new_state,
+        action_status=action_status,
     )
     if not res.get("success"):
         print(json.dumps(res, ensure_ascii=False, indent=2) if as_json else f"Error: {res['error']}")
@@ -328,6 +344,15 @@ def main() -> None:
     p_decide.add_argument("--kill-switch", type=str, default=None, help="Review trigger or kill-switch")
     p_decide.add_argument("--review-days", type=int, default=90, help="Days until review (default: 90)")
     p_decide.add_argument("--review", type=str, default=None, help="Explicit review date (YYYY-MM-DD)")
+    p_decide.add_argument(
+        "--action-status",
+        type=str,
+        default="pending",
+        choices=["pending", "executed", "deliberate-hold", "decayed"],
+        help="Execution state of the action linked to this decision",
+    )
+    p_decide.add_argument("--sources", type=str, nargs="+", default=None, help="Source note titles consulted (derived_from)")
+    p_decide.add_argument("--project", type=str, nargs="+", default=None, help="Associated project note titles")
     p_decide.add_argument("--json", action="store_true", help="JSON output")
 
     p_pm = subparsers.add_parser("post-mortem", help="Record an empirical post-mortem for a decision")
@@ -335,6 +360,13 @@ def main() -> None:
     p_pm.add_argument("--outcome", type=str, required=True, help="Observed actual outcome")
     p_pm.add_argument("--learning", type=str, required=True, help="Permanent learning takeaway")
     p_pm.add_argument("--state", type=str, default="validated", choices=["validated", "falsified", "abandoned"])
+    p_pm.add_argument(
+        "--action-status",
+        type=str,
+        default=None,
+        choices=["pending", "executed", "deliberate-hold", "decayed"],
+        help="Final execution status (executed, deliberate-hold, decayed, or pending)",
+    )
     p_pm.add_argument("--json", action="store_true", help="JSON output")
 
     p_lint = subparsers.add_parser("lint", help="Run structural and semantic Vault health audit")
@@ -357,7 +389,7 @@ def main() -> None:
     p_infer.add_argument(
         "--gemini-model",
         type=str,
-        default="gemini-2.5-flash-lite",
+        default="gemini-3.5-flash-lite",
         help="Gemini model name when using GeminiLLMAdapter.",
     )
     p_infer.add_argument(
@@ -384,6 +416,9 @@ def main() -> None:
             kill_switch=args.kill_switch,
             review_date=args.review,
             review_days=args.review_days,
+            action_status=args.action_status,
+            derived_from=args.sources,
+            projects=args.project,
             as_json=args.json,
         )
     elif args.command == "post-mortem":
@@ -392,6 +427,7 @@ def main() -> None:
             outcome=args.outcome,
             learning=args.learning,
             new_state=args.state,
+            action_status=args.action_status,
             as_json=args.json,
         )
     elif args.command == "lint":
@@ -405,15 +441,12 @@ def main() -> None:
         from atena.services.relation_inference_service import RelationInferenceService
 
         llm_provider: Any = None
-        use_ollama_llm = args.provider == "ollama"
         if args.provider in ("auto", "gemini"):
             gemini = GeminiLLMAdapter(model_name=args.gemini_model, min_interval_seconds=4.2)
             if gemini.client is not None:
                 llm_provider = gemini
             elif args.provider == "gemini":
                 raise RuntimeError("GEMINI_API_KEY missing in .env for --provider gemini.")
-            else:
-                use_ollama_llm = True
 
         if llm_provider is None:
             llm_provider = OllamaLLMAdapter(
@@ -433,10 +466,9 @@ def main() -> None:
         print(
             f"Running typed edge inference (filter: '{args.dir}', start: {args.start_index}, provider: '{type(llm_provider).__name__}')..."
         )
-        if use_ollama_llm:
-            with OllamaManager():
-                results = svc.infer_vault_relations(directory_filter=args.dir, start_index=args.start_index)
-        else:
+        # Always wrap infer_vault_relations in OllamaManager because uncached
+        # note embeddings rely on Ollama even when Gemini classifies edges.
+        with OllamaManager():
             results = svc.infer_vault_relations(directory_filter=args.dir, start_index=args.start_index)
         print(json.dumps(results, indent=2, ensure_ascii=False))
     else:

@@ -129,6 +129,7 @@ class JsonStateManifest:
         file_size: int | None = None,
         mtime_ns: int | None = None,
         categories: list[str] | None = None,
+        body_hash: str | None = None,
     ) -> None:
         data = self._load()
         entry: dict[str, Any] = {
@@ -143,6 +144,8 @@ class JsonStateManifest:
             entry["mtime_ns"] = mtime_ns
         if categories is not None:
             entry["categories"] = categories
+        if body_hash is not None:
+            entry["body_hash"] = body_hash
         data[relative_path] = entry
         self._save(data)
 

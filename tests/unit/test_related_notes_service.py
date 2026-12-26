@@ -188,3 +188,216 @@ def test_related_notes_falls_back_to_shared_category_or_best_neighbor(tmp_path: 
 
     src_text = (vault_dir / "Source.md").read_text(encoding="utf-8")
     assert "[[SharedCat]]" in src_text
+
+
+def test_related_notes_caps_multi_part_series_and_respects_related_locked(tmp_path: Path) -> None:
+    class SeriesFloodClusterIndex:
+        def get_embedding(self, ucm_id: str) -> list[float] | None:
+            return [0.1, 0.2, 0.3]
+
+        def find_similar_notes(self, embedding: list[float], top_k: int = 5) -> list[tuple[str, float]]:
+            return [
+                ("ucm-yc-1", 0.90),
+                ("ucm-yc-2", 0.89),
+                ("ucm-yc-3", 0.88),
+                ("ucm-tech", 0.80),
+            ]
+
+    vault_dir = tmp_path / "vault"
+    vault_dir.mkdir()
+    (vault_dir / "Source.md").write_text(
+        "---\nid: ucm-src\ndomain: Data Science & Analytics\n---\nBody", encoding="utf-8"
+    )
+    (vault_dir / "Locked.md").write_text(
+        "---\nid: ucm-locked\ndomain: Data Science & Analytics\nrelated_locked: true\nrelated: ['[[ManualNote]]']\n---\nBody",
+        encoding="utf-8",
+    )
+    (vault_dir / "YC Library - Founder Track - 01 KPI.md").write_text(
+        "---\nid: ucm-yc-1\ndomain: Data Science & Analytics\n---\nBody", encoding="utf-8"
+    )
+    (vault_dir / "YC Library - Founder Track - 02 Metrics.md").write_text(
+        "---\nid: ucm-yc-2\ndomain: Data Science & Analytics\n---\nBody", encoding="utf-8"
+    )
+    (vault_dir / "YC Library - Founder Track - 03 Growth.md").write_text(
+        "---\nid: ucm-yc-3\ndomain: Data Science & Analytics\n---\nBody", encoding="utf-8"
+    )
+    (vault_dir / "Distributed Systems.md").write_text(
+        "---\nid: ucm-tech\ndomain: Data Science & Analytics\n---\nBody", encoding="utf-8"
+    )
+
+    manifest = JsonStateManifest(str(tmp_path / "manifest.json"))
+    svc = RelatedNotesService(
+        vault_dir=vault_dir,
+        cluster_index=SeriesFloodClusterIndex(),
+        embeddings=MockEmbeddingProvider(),
+        manifest=manifest,
+        max_related=3,
+        min_score=0.58,
+        max_per_series=1,
+    )
+    svc.recalculate_all()
+
+    src_text = (vault_dir / "Source.md").read_text(encoding="utf-8")
+    yc_hits = src_text.count("YC Library - Founder Track")
+    assert yc_hits == 1
+    assert "[[Distributed Systems]]" in src_text
+
+    locked_text = (vault_dir / "Locked.md").read_text(encoding="utf-8")
+    assert "[[ManualNote]]" in locked_text
+    assert "Distributed Systems" not in locked_text
+
+
+def test_related_notes_llm_verification_keeps_multiple_valid_same_series_links(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    class PairClusterIndex:
+        def get_embedding(self, ucm_id: str) -> list[float] | None:
+            return [0.1, 0.2, 0.3]
+
+        def find_similar_notes(self, embedding: list[float], top_k: int = 5) -> list[tuple[str, float]]:
+            return [
+                ("ucm-tm-1", 0.86),
+                ("ucm-tm-2", 0.84),
+                ("ucm-noise", 0.82),
+            ]
+
+    vault_dir = tmp_path / "vault"
+    vault_dir.mkdir()
+    (vault_dir / "Clustering.md").write_text(
+        "---\nid: ucm-src\ndomain: Artificial Intelligence & ML\n---\nK-means and vector clustering.",
+        encoding="utf-8",
+    )
+    (vault_dir / "TM - Series - 01 Text Clustering.md").write_text(
+        "---\nid: ucm-tm-1\ndomain: Artificial Intelligence & ML\n---\nDocument clustering algorithms.",
+        encoding="utf-8",
+    )
+    (vault_dir / "TM - Series - 02 Word Embeddings.md").write_text(
+        "---\nid: ucm-tm-2\ndomain: Artificial Intelligence & ML\n---\nDense embeddings for similarity.",
+        encoding="utf-8",
+    )
+    (vault_dir / "Generic Survey.md").write_text(
+        "---\nid: ucm-noise\ndomain: Artificial Intelligence & ML\n---\nBroad literature overview.",
+        encoding="utf-8",
+    )
+
+    llm = MagicMock()
+    llm.generate.return_value = '{"keep": [1, 2]}'
+    manifest = JsonStateManifest(str(tmp_path / "manifest.json"))
+    svc = RelatedNotesService(
+        vault_dir=vault_dir,
+        cluster_index=PairClusterIndex(),
+        embeddings=MockEmbeddingProvider(),
+        manifest=manifest,
+        max_related=3,
+        min_score=0.58,
+        llm_provider=llm,
+    )
+    svc.recalculate_all()
+
+    src_text = (vault_dir / "Clustering.md").read_text(encoding="utf-8")
+    assert "[[TM - Series - 01 Text Clustering]]" in src_text
+    assert "[[TM - Series - 02 Word Embeddings]]" in src_text
+    assert "[[Generic Survey]]" not in src_text
+
+
+def test_related_notes_excludes_self_match_from_adaptive_gap_floor(tmp_path: Path) -> None:
+    class SelfMatchClusterIndex:
+        def get_embedding(self, ucm_id: str) -> list[float] | None:
+            return [0.1, 0.2, 0.3]
+
+        def find_similar_notes(self, embedding: list[float], top_k: int = 5) -> list[tuple[str, float]]:
+            return [
+                ("ucm-src", 1.00),
+                ("ucm-coint", 0.77),
+                ("ucm-arma", 0.72),
+                ("ucm-weak", 0.59),
+            ]
+
+    vault_dir = tmp_path / "vault"
+    vault_dir.mkdir()
+    (vault_dir / "ADL schema completo.md").write_text(
+        "---\nid: ucm-src\ndomain: Data Science & Analytics\n---\nADL model", encoding="utf-8"
+    )
+    (vault_dir / "Cointegration.md").write_text(
+        "---\nid: ucm-coint\ndomain: Data Science & Analytics\n---\nCointegration", encoding="utf-8"
+    )
+    (vault_dir / "ARMA.md").write_text(
+        "---\nid: ucm-arma\ndomain: Data Science & Analytics\n---\nARMA", encoding="utf-8"
+    )
+    (vault_dir / "WeakNote.md").write_text(
+        "---\nid: ucm-weak\ndomain: Data Science & Analytics\n---\nWeak", encoding="utf-8"
+    )
+
+    manifest = JsonStateManifest(str(tmp_path / "manifest.json"))
+    svc = RelatedNotesService(
+        vault_dir=vault_dir,
+        cluster_index=SelfMatchClusterIndex(),
+        embeddings=MockEmbeddingProvider(),
+        manifest=manifest,
+        max_related=3,
+        min_score=0.58,
+        relative_gap=0.12,
+    )
+    svc.recalculate_all()
+
+    src_text = (vault_dir / "ADL schema completo.md").read_text(encoding="utf-8")
+    assert "[[Cointegration]]" in src_text
+    assert "[[ARMA]]" in src_text
+    assert "[[WeakNote]]" not in src_text
+
+
+def test_related_notes_recalculate_for_paths_updates_only_selected_note(tmp_path: Path) -> None:
+    vault_dir = tmp_path / "vault"
+    vault_dir.mkdir()
+    (vault_dir / "Target.md").write_text(
+        "---\nid: ucm-src\ndomain: AI\ncategories: ['[[AI]]']\n---\nBody", encoding="utf-8"
+    )
+    (vault_dir / "Untouched.md").write_text(
+        "---\nid: ucm-other\ndomain: AI\ncategories: ['[[AI]]']\n---\nBody", encoding="utf-8"
+    )
+    (vault_dir / "Intra1.md").write_text(
+        "---\nid: ucm-intra-1\ndomain: AI\ncategories: ['[[AI]]']\n---\nBody", encoding="utf-8"
+    )
+
+    manifest = JsonStateManifest(str(tmp_path / "manifest.json"))
+    svc = RelatedNotesService(
+        vault_dir=vault_dir,
+        cluster_index=MockClusterIndex(),
+        embeddings=MockEmbeddingProvider(),
+        manifest=manifest,
+        max_related=3,
+        min_score=0.58,
+    )
+    counts = svc.recalculate_for_paths(["Target.md"])
+    assert counts == {"updated": 1, "skipped": 0, "errors": 0}
+    assert "[[Intra1]]" in (vault_dir / "Target.md").read_text(encoding="utf-8")
+    assert "related:" not in (vault_dir / "Untouched.md").read_text(encoding="utf-8")
+
+
+def test_related_notes_opens_llm_circuit_breaker_after_consecutive_failures(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    vault_dir = tmp_path / "vault"
+    vault_dir.mkdir()
+    for name, uid in [("A.md", "ucm-a"), ("B.md", "ucm-b"), ("C.md", "ucm-c"), ("Intra1.md", "ucm-intra-1")]:
+        (vault_dir / name).write_text(
+            f"---\nid: {uid}\ndomain: AI\ncategories: ['[[AI]]']\n---\nBody", encoding="utf-8"
+        )
+
+    llm = MagicMock()
+    llm.generate.side_effect = RuntimeError("503 UNAVAILABLE")
+    manifest = JsonStateManifest(str(tmp_path / "manifest.json"))
+    svc = RelatedNotesService(
+        vault_dir=vault_dir,
+        cluster_index=MockClusterIndex(),
+        embeddings=MockEmbeddingProvider(),
+        manifest=manifest,
+        max_related=3,
+        min_score=0.58,
+        llm_provider=llm,
+        llm_failure_threshold=2,
+    )
+    counts = svc.recalculate_all()
+    assert counts["errors"] == 0
+    assert llm.generate.call_count == 2
+    assert "[[Intra1]]" in (vault_dir / "C.md").read_text(encoding="utf-8")

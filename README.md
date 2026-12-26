@@ -5,7 +5,7 @@
 [![Python](https://img.shields.io/badge/Python-3.11+-3776AB?style=flat&logo=python&logoColor=white)](https://www.python.org/)
 [![Architecture](https://img.shields.io/badge/Architecture-Hexagonal%20(Ports%20%26%20Adapters)-1f6feb)](#architecture)
 [![Vector Store](https://img.shields.io/badge/Vector%20Store-ChromaDB%20%7C%20bge--m3-d97706)](#retrieval-pipeline)
-[![Tests](https://img.shields.io/badge/Tests-51%20Passing-2ea043)](#testing)
+[![Tests](https://img.shields.io/badge/Tests-65%20Passing-2ea043)](#testing)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 
 ---
@@ -31,7 +31,7 @@ ATENA solves both problems on top of plain Markdown files without locking knowle
 ATENA follows **Hexagonal Architecture (Ports & Adapters)**. Domain entities and service workflows depend exclusively on abstract port interfaces (`atena/domain/ports.py`), keeping storage, embedding models, vector indices, and LLM providers swappable.
 
 ```
-                     Obsidian Vault (.md) / CLI / FastAPI UI
+                     Obsidian Vault (.md) / CLI (atena_cli.py)
                                        │
                                        ▼
 ┌────────────────────────────────────────────────────────────────────────────┐
@@ -57,7 +57,6 @@ ATENA follows **Hexagonal Architecture (Ports & Adapters)**. Domain entities and
 | `atena/services/` | Use-case orchestration: RAG chat, chunking, taxonomy, graph linking, decision ledger, lifecycle, linting, and sync. |
 | `atena/adapters/` | Concrete implementations for Obsidian filesystem, ChromaDB (`ucm_chunks`), BM25, Ollama embeddings & lifecycle, Gemini LLM, reranker, and SHA-256 manifest. |
 | `atena_cli.py` | Unified JSON/CLI interface for agents and terminal workflows. |
-| `api.py` | FastAPI server exposing `/api/chat` and `/api/save_note` with web UI in `static/`. |
 | `sync_vault.py`, `migrate_vault.py` | Incremental SHA-256 indexing and full vault migration pipelines. |
 | `recalculate_related.py`, `manage_lifecycle.py`, `lint_vault.py` | Graph link recomputation, cognitive decay auditing, and structural vault health checks. |
 | `tests/unit/` | Deterministic unit test suite with zero network dependencies. |
@@ -84,9 +83,11 @@ Legacy synonyms and formatting variants are deterministically normalized onto th
 
 ### 3. Knowledge Graph & Lifecycle Governance
 
-* **Diversified `related` Links ([`RelatedNotesService`](atena/services/related_notes_service.py)):** Combines intra-domain neighbors (`min_similarity_score` `0.58` default) with selective cross-domain bridges (`>= 0.70` default, up to `max_related` `3`).
-* **Directional Typed Edges ([`RelationInferenceService`](atena/services/relation_inference_service.py)):** Infers `extends`, `contradicts`, `implements`, and `prerequisite` relationships.
-* **Cognitive Decay & Linting ([`NoteLifecycleService`](atena/services/note_lifecycle_service.py), [`LinterService`](atena/services/linter_service.py)):** Tracks inbound citation weight, flags dormant notes past `retention_inactivity_days`, detects dangling wikilinks and orphan notes, and rebuilds master hubs ([`MasterHubService`](atena/services/master_hub_service.py)).
+* **Diversified `related` Links ([`RelatedNotesService`](atena/services/related_notes_service.py)):** Combines intra-domain neighbors (`min_similarity_score` `0.58` default) with selective cross-domain bridges (`>= 0.70` default, up to `max_related` `5`, with `max_per_series=2` anti-noise cap in vector-only mode).
+* **Directional Typed Edges ([`RelationInferenceService`](atena/services/relation_inference_service.py)):** Infers `extends`, `contradicts`, `implements`, and `prerequisite` relationships. All typed edges, including `contradicts`, count as inbound citations protecting target notes from decay.
+* **Decision Ledger & Action Status ([`DecisionService`](atena/services/decision_service.py)):** Records discrete decisions in `Knowledge/Decisions/` with full reasoning, `derived_from` source wikilinks, optional `projects` links, falsifiable review deadlines, `action_status` (`pending`, `executed`, `deliberate-hold`, `decayed`), and empirical post-mortems.
+* **Cognitive Decay, Freshness & Linting ([`NoteLifecycleService`](atena/services/note_lifecycle_service.py), [`LinterService`](atena/services/linter_service.py)):** Tracks inbound citation weight, flags dormant notes past `retention_inactivity_days`, detects dangling wikilinks and orphan notes, audits time-sensitive note freshness (`volatility`, `verification_status`, `verified_on`, `data_review`, `primary_sources`) with `OVERDUE`/`DUE TODAY`/`DUE SOON` alerts and passive candidates (daily inside `sync_vault.py` and live in `atena_cli.py search`), and rebuilds master hubs ([`MasterHubService`](atena/services/master_hub_service.py)).
+  * **Volatility Policy (`Frequency × Impact`):** `high` (prices, quotas, taxes, legal deadlines: 1–3 month review), `medium` (evolving tools or framework EU laws: 6–12 month review), `low` (evergreen theory, math, mental models, and immutable `WebClips`, whose evolving topics are maintained in synthesis notes rather than rewriting source clips).
 
 ---
 
@@ -140,11 +141,11 @@ python atena_cli.py search "antifragility and asymmetry" --top-k 5 --json
 # Save a new structured concept note
 python atena_cli.py save "Note Title" "Markdown body" --cat "Software & Agents"
 
-# Record a decision with falsifiable review deadline
-python atena_cli.py decide "Vector Collection Schema" --review-days 90 --json
+# Record a decision with source provenance, project link, action status, and review deadline
+python atena_cli.py decide "Vector Collection Schema" --sources "Benchmark_RAG" --project "ATENA" --action-status pending --review-days 90 --json
 
-# Log an empirical post-mortem
-python atena_cli.py post-mortem "Vector Collection Schema" --outcome "..." --learning "..."
+# Log an empirical post-mortem and close action status
+python atena_cli.py post-mortem "Vector Collection Schema" --outcome "..." --learning "..." --state validated --action-status executed
 
 # Audit vault structural health
 python atena_cli.py lint --json
@@ -156,7 +157,7 @@ python atena_cli.py reflect "Slow retrieval on long university notes"
 python atena_cli.py infer-relations
 ```
 
-### Vault Pipelines & Web Cockpit
+### Vault Pipelines
 
 ```powershell
 # Full vault migration and fresh chunked index build
@@ -166,12 +167,9 @@ python migrate_vault.py
 python sync_vault.py
 
 # Recompute diversified graph links and lifecycle audit
-python recalculate_related.py [--max-related 3 --min-score 0.58 --min-bridge-score 0.70]
+python recalculate_related.py [--max-related 5 --min-score 0.58 --min-bridge-score 0.70]
 python manage_lifecycle.py
 python lint_vault.py
-
-# Start FastAPI web cockpit (default http://127.0.0.1:8000)
-uvicorn api:app --reload
 ```
 
 ### Silent Background Sync (Windows)
@@ -186,7 +184,7 @@ uvicorn api:app --reload
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-All 51 unit tests run offline using deterministic mocks and in-memory adapters.
+All 65 unit tests run offline using deterministic mocks and in-memory adapters.
 
 ---
 

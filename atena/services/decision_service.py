@@ -25,6 +25,9 @@ class DecisionValidation(TypedDict):
     overdue: bool
 
 
+ACTION_STATES: tuple[str, ...] = ("pending", "executed", "deliberate-hold", "decayed")
+
+
 class DecisionService:
     """Audits active strategic decisions for review deadlines and metadata completeness."""
 
@@ -105,6 +108,9 @@ class DecisionService:
         review_date: str | None = None,
         review_days: int = 90,
         origin: str = "atena-agent-cli",
+        action_status: str = "pending",
+        derived_from: list[str] | None = None,
+        projects: list[str] | None = None,
     ) -> dict[str, Any]:
         """Create a structured Decision Ledger note using VaultStorage frontmatter serialization."""
         vault_dir = self._storage.vault_dir
@@ -141,12 +147,22 @@ class DecisionService:
             if "## Post-Mortem Log" not in body:
                 body += "\n\n---\n## Post-Mortem Log (Complete at Review)\n- **Actual Outcome:** \n- **Key Learnings:** "
 
+        if action_status not in ACTION_STATES:
+            raise ValueError(f"Invalid action_status '{action_status}'. Expected one of {ACTION_STATES}.")
+
         post = frontmatter.Post(content=f"# Decision: {title}\n\n{body}\n")
         post["domain"] = "Decision Theory & Systems"
         post["type"] = "decision"
         post["categories"] = ["[[Decision Theory & Systems]]"]
+        if projects:
+            post["projects"] = [f"[[{p.replace('[[', '').replace(']]', '').strip()}]]" for p in projects if p.strip()]
+        if derived_from:
+            post["derived_from"] = [
+                f"[[{s.replace('[[', '').replace(']]', '').strip()}]]" for s in derived_from if s.strip()
+            ]
         post["tags"] = ["decision"]
         post["decision_state"] = "active"
+        post["action_status"] = action_status
         post["decision_date"] = today_str
         post["review_date"] = rev_str
         post["origin"] = origin
@@ -159,6 +175,7 @@ class DecisionService:
             "filename": file_path.stem,
             "path": f"Knowledge/Decisions/{file_path.name}",
             "review_date": rev_str,
+            "action_status": action_status,
         }
 
     def record_post_mortem(
@@ -167,6 +184,7 @@ class DecisionService:
         outcome: str,
         learning: str,
         new_state: str = "validated",
+        action_status: str | None = None,
     ) -> dict[str, Any]:
         """Update a Decision Ledger note's frontmatter state and post-mortem log atomically."""
         decisions_dir = self._storage.vault_dir / "Knowledge" / "Decisions"
@@ -188,12 +206,18 @@ class DecisionService:
 
         post["decision_state"] = new_state
         post.metadata.pop("stato_decisione", None)
+        if action_status is not None:
+            if action_status not in ACTION_STATES:
+                raise ValueError(f"Invalid action_status '{action_status}'. Expected one of {ACTION_STATES}.")
+            post["action_status"] = action_status
+        effective_action = post.get("action_status", "pending")
         if "post_mortem_date" not in post.metadata:
             post["post_mortem_date"] = today_str
 
         pm_block = (
             f"\n- **Post-Mortem Date:** {today_str}\n"
             f"- **Final State:** {new_state.upper()}\n"
+            f"- **Action Status:** {effective_action}\n"
             f"- **Actual Outcome:** {outcome.strip()}\n"
             f"- **Key Learnings:** {learning.strip()}\n"
         )
@@ -215,6 +239,7 @@ class DecisionService:
             "success": True,
             "filename": target_file.stem,
             "new_state": new_state,
+            "action_status": effective_action,
             "post_mortem_date": today_str,
             "path": f"Knowledge/Decisions/{target_file.name}",
         }

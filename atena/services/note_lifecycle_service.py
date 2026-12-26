@@ -68,7 +68,7 @@ class NoteLifecycleService:
 
                 # Count outbound wikilinks across frontmatter and body as inbound citations on targets
                 targets: set[str] = set()
-                for field_key in ("related", "projects", "courses", "extends", "implements", "prerequisite", "derived_from", "leads_to"):
+                for field_key in ("related", "projects", "courses", "extends", "contradicts", "implements", "prerequisite", "derived_from", "leads_to"):
                     vals: Any = post.get(field_key) or []
                     if isinstance(vals, str):
                         vals = [vals]

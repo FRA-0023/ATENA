@@ -188,3 +188,32 @@ def test_sync_promotes_inline_project_tag_to_frontmatter(tmp_path: Path) -> None
     assert "- project" in text
     assert "#project" not in text
     assert "#noise-tag" not in text
+
+
+def test_sync_skips_reembedding_on_frontmatter_only_edit(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    note = vault / "Meta_Note.md"
+    note.write_text(
+        "---\ncategories:\n- '[[Business & Strategy]]'\nvolatility: low\n---\n\n# Title\nStable body.\n",
+        encoding="utf-8",
+    )
+
+    manifest = JsonStateManifest(str(tmp_path / "manifest.json"))
+    idx = MockClusterIndex()
+    svc = VaultSyncService(str(vault), manifest, MockEmbeddingProvider(), idx)
+
+    first = svc.sync_vault()
+    assert first.updated == 1
+    assert first.body_changed_paths == ["Meta_Note.md"]
+    # Second pass indexes the newly created category hub so the third pass isolates Meta_Note.md.
+    svc.sync_vault()
+    chunks_before_edit = len(idx.registered_chunks)
+
+    text = note.read_text(encoding="utf-8").replace("volatility: low", "volatility: medium")
+    note.write_text(text, encoding="utf-8")
+
+    third = svc.sync_vault()
+    assert third.updated == 0
+    assert third.body_changed_paths == []
+    assert len(idx.registered_chunks) == chunks_before_edit

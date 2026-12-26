@@ -14,6 +14,29 @@ from atena.domain.ports import ClusterIndex, EmbeddingProvider, LLMProvider, Vau
 logger = get_logger(__name__)
 
 VALID_EDGE_TYPES: tuple[str, ...] = ("extends", "contradicts", "implements", "prerequisite")
+MIN_CONTRADICTION_REASON_LEN: int = 15
+
+EDGE_DEFINITIONS_BLOCK: str = (
+    "Predicate definitions (apply strictly):\n"
+    "- 'extends': Note A builds on, complements, deepens, or applies Note B's idea from another angle.\n"
+    "- 'implements': Note A turns Note B's theory/principle into concrete code, steps, script, or workflow.\n"
+    "- 'prerequisite': Understanding Note B is required before Note A makes sense.\n"
+    "- 'contradicts': STRICT ONLY when Note A and Note B discuss the exact same topic/claim/mechanism "
+    "and assert mutually exclusive or directly opposing conclusions. Complementary strategies, "
+    "different abstraction levels, or distinct tools that help each other are 'extends' or 'none'.\n"
+    "- 'none': Weak, tangential, or unrelated."
+)
+
+
+def validate_edge_decision(edge_type: str, reason: str = "") -> str:
+    """Reject unsubstantiated `contradicts` edges lacking a concrete opposing-claim justification."""
+    normalized = str(edge_type or "none").strip().lower()
+    if normalized not in VALID_EDGE_TYPES:
+        return "none"
+    if normalized == "contradicts" and len(str(reason or "").strip()) < MIN_CONTRADICTION_REASON_LEN:
+        logger.debug("Rejected unjustified 'contradicts' edge (reason too short: %r).", reason)
+        return "none"
+    return normalized
 
 
 class RelationInferenceService:
@@ -106,18 +129,25 @@ class RelationInferenceService:
                 if len(pending_targets) == 1:
                     target_name, target_body = pending_targets[0]
                     prompt = (
-                        "Determine the directional semantic relation from Note A to Note B. "
-                        f"Allowed relation types: {list(VALID_EDGE_TYPES)} or 'none'. "
-                        'Return ONLY JSON: {"relation": "<type_or_none>"}.\n\n'
+                        "Determine the directional semantic relation from Note A to Note B.\n"
+                        f"{EDGE_DEFINITIONS_BLOCK}\n\n"
+                        "If returning 'contradicts', provide 'reason' quoting the two incompatible claims.\n"
+                        'Return ONLY JSON: {"relation": "<type_or_none>", "reason": "<short_reason_if_contradicts>"}.\n\n'
                         f"Note A ({ucm.suggest_filename()}):\n{ucm.content[:1000]}\n\n"
                         f"Note B ({target_name}):\n{target_body}"
                     )
                     result = self._call_llm_json(prompt)
-                    edge_type = str(
+                    raw_edge = str(
                         result.get("relation")
                         or (result.get("relations", {}).get("1") if isinstance(result.get("relations"), dict) else None)
                         or result.get("1", "none")
-                    ).strip().lower()
+                    )
+                    raw_reason = str(
+                        result.get("reason")
+                        or (result.get("reasons", {}).get("1") if isinstance(result.get("reasons"), dict) else "")
+                        or ""
+                    )
+                    edge_type = validate_edge_decision(raw_edge, raw_reason)
                     if edge_type in VALID_EDGE_TYPES:
                         getattr(ucm, edge_type).append(target_name)
                         existing_links.add(target_name)
@@ -128,26 +158,33 @@ class RelationInferenceService:
                         f"[{idx}] {t_name}:\n{t_body}" for idx, (t_name, t_body) in enumerate(pending_targets, start=1)
                     )
                     prompt = (
-                        "Determine the directional semantic relation from Note A to each numbered candidate note. "
-                        f"Allowed relation types: {list(VALID_EDGE_TYPES)} or 'none'. "
-                        'Return ONLY JSON: {"relations": {"1": "<type_or_none>", "2": "<type_or_none>"}}.\n\n'
+                        "Determine the directional semantic relation from Note A to each numbered candidate note.\n"
+                        f"{EDGE_DEFINITIONS_BLOCK}\n\n"
+                        "For any entry marked 'contradicts', include its justification in 'reasons' naming the two incompatible claims.\n"
+                        'Return ONLY JSON: {"relations": {"1": "<type_or_none>", "2": "<type_or_none>"}, "reasons": {"1": "<only_if_contradicts>"}}.\n\n'
                         f"Note A ({ucm.suggest_filename()}):\n{ucm.content[:1000]}\n\n"
                         f"Candidates:\n{cand_blocks}"
                     )
                     result = self._call_llm_json(prompt)
                     rels_map = result.get("relations")
+                    raw_reasons = result.get("reasons")
+                    reasons_map: dict[object, object] = raw_reasons if isinstance(raw_reasons, dict) else {}
                     if not isinstance(rels_map, dict) and any(str(i) in result for i in range(1, len(pending_targets) + 1)):
                         rels_map = result
                     if isinstance(rels_map, dict):
                         for idx, (target_name, _t_body) in enumerate(pending_targets, start=1):
-                            edge_type = str(rels_map.get(str(idx), "none")).strip().lower()
+                            raw_edge = str(rels_map.get(str(idx), "none"))
+                            raw_reason = str(reasons_map.get(str(idx), ""))
+                            edge_type = validate_edge_decision(raw_edge, raw_reason)
                             if edge_type in VALID_EDGE_TYPES:
                                 getattr(ucm, edge_type).append(target_name)
                                 existing_links.add(target_name)
                                 relations_added += 1
                                 updated = True
                     elif "relation" in result:
-                        edge_type = str(result.get("relation", "none")).strip().lower()
+                        raw_edge = str(result.get("relation", "none"))
+                        raw_reason = str(result.get("reason", ""))
+                        edge_type = validate_edge_decision(raw_edge, raw_reason)
                         if edge_type in VALID_EDGE_TYPES:
                             target_name = pending_targets[0][0]
                             getattr(ucm, edge_type).append(target_name)

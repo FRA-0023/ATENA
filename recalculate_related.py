@@ -29,7 +29,37 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Override minimum similarity score for the 1-slot intra-domain anchor fallback.",
     )
+    parser.add_argument(
+        "--only-changed",
+        action="store_true",
+        help="Recalculate only notes whose content hash differs from manifest or that lack related links.",
+    )
+    parser.add_argument(
+        "--paths",
+        nargs="+",
+        default=None,
+        help="Recalculate only the specified vault-relative or absolute note paths.",
+    )
     return parser.parse_args(argv)
+
+
+def _find_changed_note_paths(vault_dir: Path, manifest: JsonStateManifest) -> list[str]:
+    changed: list[str] = []
+    for path in vault_dir.rglob("*.md"):
+        rel_path = path.relative_to(vault_dir).as_posix()
+        if "Knowledge/Categories/" in rel_path or path.stem in {"000_Hub_Semantico", "Home"}:
+            continue
+        entry = manifest.get_entry(rel_path)
+        if not entry:
+            changed.append(rel_path)
+            continue
+        try:
+            stat = path.stat()
+            if entry.get("mtime_ns") != stat.st_mtime_ns or entry.get("file_size") != stat.st_size:
+                changed.append(rel_path)
+        except OSError:
+            continue
+    return changed
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -40,7 +70,7 @@ def main(argv: list[str] | None = None) -> None:
     collection = config.get("chroma_collection", "ucm_chunks")
     manifest_path = str(Path(chroma_dir).parent / "manifest.json")
 
-    max_related = args.max_related if args.max_related is not None else int(config.get("max_related", 3))
+    max_related = args.max_related if args.max_related is not None else int(config.get("max_related", 5))
     min_score = args.min_score if args.min_score is not None else float(config.get("min_similarity_score", 0.58))
 
     manifest = JsonStateManifest(manifest_path)
@@ -58,7 +88,13 @@ def main(argv: list[str] | None = None) -> None:
             min_bridge_score=args.min_bridge_score,
             min_fallback_score=args.min_fallback_score,
         )
-        counts = service.recalculate_all()
+        if args.paths:
+            counts = service.recalculate_for_paths(args.paths)
+        elif args.only_changed:
+            changed_paths = _find_changed_note_paths(Path(vault_dir), manifest)
+            counts = service.recalculate_for_paths(changed_paths)
+        else:
+            counts = service.recalculate_all()
 
     print(
         f"Related links updated: {counts['updated']} updated, "

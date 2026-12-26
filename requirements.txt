@@ -1,9 +1,7 @@
 PyYAML
 chromadb
-fastapi
 google-genai
 ollama
 pydantic
 python-dotenv
 python-frontmatter
-uvicorn

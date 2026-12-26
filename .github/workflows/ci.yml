@@ -28,13 +28,13 @@ jobs:
           pip install -r requirements-dev.txt
 
       - name: Syntax check
-        run: python -m compileall -q atena api.py atena_cli.py sync_vault.py migrate_vault.py recalculate_related.py manage_lifecycle.py lint_vault.py
+        run: python -m compileall -q atena atena_cli.py sync_vault.py migrate_vault.py recalculate_related.py manage_lifecycle.py lint_vault.py
 
       - name: Lint
         run: ruff check .
 
       - name: Typecheck
-        run: mypy atena api.py atena_cli.py
+        run: mypy atena atena_cli.py sync_vault.py migrate_vault.py recalculate_related.py manage_lifecycle.py lint_vault.py
 
       - name: Run unit tests
         run: pytest -q --tb=short

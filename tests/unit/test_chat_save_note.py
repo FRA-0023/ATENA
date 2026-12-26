@@ -179,3 +179,44 @@ def test_select_diverse_chunks_caps_per_note_to_avoid_microclustering() -> None:
     ranked = ["a::0", "a::1", "a::2", "a::3", "b::0", "c::0", "d::0"]
     selected = ChatService._select_diverse_chunks(ranked, pool, max_chunks=5, max_per_note=2)
     assert selected == ["a::0", "a::1", "b::0", "c::0", "d::0"]
+
+
+def test_is_project_status_query_detects_bilingual_operational_cues() -> None:
+    assert ChatService._is_project_status_query("A che punto è il progetto ATENA?") is True
+    assert ChatService._is_project_status_query("Quali sono i blocchi aperti e il prossimo passo?") is True
+    assert ChatService._is_project_status_query("What is the current status and blockers?") is True
+    assert ChatService._is_project_status_query("Cos'è il principio di antifragilità?") is False
+
+
+def test_boost_project_candidates_promotes_project_docs_over_logs() -> None:
+    proj_ucm = UCM(
+        id="proj-1",
+        timestamp=datetime.now(),
+        origin="vault",
+        content="# Alpha Project\nCurrent state.",
+        doc_type="project",
+    )
+    log_ucm = UCM(
+        id="log-1",
+        timestamp=datetime.now(),
+        origin="vault",
+        content="# Old Meeting Log\nOld notes.",
+        doc_type="journal",
+    )
+    chunk_pool = {
+        "log-1::0": {"ucm_id": "log-1"},
+        "proj-1::0": {"ucm_id": "proj-1"},
+        "meta-proj::0": {"ucm_id": "meta-proj", "metadata": {"type": "project"}},
+    }
+    candidates = [
+        ("log-1::0", 0.030),
+        ("proj-1::0", 0.025),
+        ("meta-proj::0", 0.024),
+    ]
+
+    boosted = ChatService._boost_project_candidates(
+        candidates, chunk_pool, {"proj-1": proj_ucm, "log-1": log_ucm}
+    )
+
+    assert [cid for cid, _ in boosted] == ["proj-1::0", "meta-proj::0", "log-1::0"]
+

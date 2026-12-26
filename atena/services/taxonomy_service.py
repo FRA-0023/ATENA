@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from atena.domain.ports import LLMProvider
+    from atena.domain.ports import ClusterIndex, EmbeddingProvider, LLMProvider
 
 
 CONTROLLED_DOMAINS: tuple[str, ...] = (
@@ -51,7 +51,8 @@ SYNONYM_MAP: dict[str, str] = {
     "artificial intelligence": "Artificial Intelligence & ML",
     "artificial intelligence & ml": "Artificial Intelligence & ML",
     "machine learning": "Artificial Intelligence & ML",
-    "technology": "Software & Agents",
+    "text mining and search": "Artificial Intelligence & ML",
+    "information retrieval": "Artificial Intelligence & ML",
     "agents": "Software & Agents",
     "atena": "Software & Agents",
     "guida agentica": "Software & Agents",
@@ -62,6 +63,7 @@ SYNONYM_MAP: dict[str, str] = {
     "data management": "Data Science & Analytics",
     "data analysis": "Data Science & Analytics",
     "data strategy": "Data Science & Analytics",
+    "data visualization": "Data Science & Analytics",
     "big data": "Data Science & Analytics",
     "statistical modelling": "Data Science & Analytics",
     "time series analysis": "Data Science & Analytics",
@@ -75,10 +77,14 @@ SYNONYM_MAP: dict[str, str] = {
     "econometrics": "Data Science & Analytics",
     "macroeconomia": "Economics & Finance",
     "microeconomia": "Economics & Finance",
+    "politica economica": "Economics & Finance",
     "investments": "Economics & Finance",
     "business": "Business & Strategy",
     "business strategy": "Business & Strategy",
     "strategy": "Business & Strategy",
+    "gestione aziendale": "Business & Strategy",
+    "fondamenti di economia aziendale": "Business & Strategy",
+    "enterprise architectures": "Business & Strategy",
     "projects": "Business & Strategy",
     "marketing": "Marketing & Sales",
     "marketers": "Marketing & Sales",
@@ -102,6 +108,8 @@ SYNONYM_MAP: dict[str, str] = {
     "time": "Cognitive Sciences & Growth",
     "action": "Cognitive Sciences & Growth",
     "juridical and social issues in information society": "Law & Society",
+    "diritto pubblico e dell'informatica": "Law & Society",
+    "diritto pubblico e dell’informatica": "Law & Society",
     "culture and society": "Law & Society",
     "literature and art": "General Knowledge",
 }
@@ -233,10 +241,19 @@ class TaxonomyService:
         rel_parents: list[str],
         llm: LLMProvider | None = None,
         explicit_domain: str | None = None,
+        embedding_provider: EmbeddingProvider | None = None,
+        cluster_index: ClusterIndex | None = None,
+        domain_locked: bool = False,
+        note_embedding: list[float] | None = None,
+        min_confidence: float = 0.62,
+        min_margin: float = 0.05,
     ) -> FacetClassification:
         """
-        Determine (domain, doc_type, source_channel) using folder signals, controlled
-        synonym mapping, and optional LLM structured classification with keyword fallback.
+        Determine (domain, doc_type, source_channel) using:
+        - locked/confirmed metadata preservation when domain_locked is True,
+        - Level 1 semantic kNN via embeddings + ClusterIndex,
+        - Level 2 structured LLM tie-breaker on low-confidence or ambiguous cases,
+        - keyword scoring strictly as last-resort fallback.
         """
         parents_lower = [p.lower() for p in rel_parents]
 
@@ -269,12 +286,41 @@ class TaxonomyService:
                 ]
         primary_domain = normalized_domains[0]
 
+        if domain_locked and primary_domain != "General Knowledge":
+            return FacetClassification(
+                domain=primary_domain,
+                doc_type=doc_type,
+                source_channel=source_channel,
+                categories=normalized_domains,
+            )
+
         if primary_domain == "General Knowledge" and content.strip():
-            if llm is not None:
-                llm_domain = self._classify_domain_with_llm(content, llm)
+            emb_domains, is_confident = self.infer_domains_from_embeddings(
+                content=content,
+                embedding_provider=embedding_provider,
+                cluster_index=cluster_index,
+                note_embedding=note_embedding,
+                min_confidence=min_confidence,
+                min_margin=min_margin,
+            )
+            if is_confident and emb_domains:
+                primary_domain = emb_domains[0]
+                normalized_domains = emb_domains
+            elif llm is not None:
+                llm_domain = self._classify_domain_with_llm(content, llm, candidate_domains=emb_domains or None)
                 if llm_domain:
                     primary_domain = llm_domain
                     normalized_domains = [llm_domain]
+                    for extra in emb_domains:
+                        if extra != llm_domain and extra not in normalized_domains:
+                            normalized_domains.append(extra)
+                            break
+
+            # Prefer even a low-margin semantic vector match over brittle keyword hits.
+            if primary_domain == "General Knowledge" and emb_domains:
+                primary_domain = emb_domains[0]
+                normalized_domains = emb_domains
+
             if primary_domain == "General Knowledge":
                 inferred = self.infer_domains_from_keywords(content)
                 if inferred:
@@ -288,25 +334,91 @@ class TaxonomyService:
             categories=normalized_domains,
         )
 
-    def infer_domains_from_keywords(self, content: str, max_domains: int = 2) -> list[str]:
+    def infer_domains_from_embeddings(
+        self,
+        content: str,
+        embedding_provider: EmbeddingProvider | None = None,
+        cluster_index: ClusterIndex | None = None,
+        note_embedding: list[float] | None = None,
+        top_k: int = 5,
+        min_confidence: float = 0.62,
+        min_margin: float = 0.05,
+        secondary_threshold: float = 0.68,
+    ) -> tuple[list[str], bool]:
+        """Classify domains from vector neighborhood similarity and report confidence."""
+        if cluster_index is None:
+            return [], False
+        if note_embedding is None:
+            if embedding_provider is None or not content.strip():
+                return [], False
+            try:
+                note_embedding = embedding_provider.embed(content[:2000])
+            except Exception:
+                return [], False
+
+        try:
+            proposals = cluster_index.propose_clusters(note_embedding, top_k=top_k)
+        except Exception:
+            return [], False
+
+        domain_scores: dict[str, float] = {}
+        for prop in proposals:
+            mapped = self.normalize_domain(prop.cluster)
+            if mapped == "General Knowledge":
+                continue
+            score = float(prop.score)
+            if score > domain_scores.get(mapped, -1.0):
+                domain_scores[mapped] = score
+
+        if not domain_scores:
+            return [], False
+
+        ranked = sorted(domain_scores.items(), key=lambda x: x[1], reverse=True)
+        top_domain, top_score = ranked[0]
+        second_score = ranked[1][1] if len(ranked) > 1 else 0.0
+        is_confident = top_score >= min_confidence and (
+            len(ranked) == 1 or (top_score - second_score) >= min_margin
+        )
+
+        selected = [top_domain]
+        if len(ranked) > 1 and ranked[1][1] >= secondary_threshold:
+            selected.append(ranked[1][0])
+        return selected, is_confident
+
+    def infer_domains_from_keywords(
+        self,
+        content: str,
+        max_domains: int = 2,
+        min_secondary_hits: int = 2,
+    ) -> list[str]:
         """Deterministic keyword-scoring fallback when LLM classification is unavailable."""
         text_lower = content[:4000].lower()
         scores: dict[str, int] = {}
         for domain, keywords in DOMAIN_KEYWORDS.items():
-            hits = sum(1 for kw in keywords if re.search(rf"\b{re.escape(kw)}", text_lower))
+            hits = sum(1 for kw in keywords if re.search(rf"\b{re.escape(kw)}\b", text_lower))
             if hits > 0:
                 scores[domain] = hits
 
         if not scores:
             return []
         ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)
-        return [domain for domain, _ in ranked[:max_domains]]
+        selected = [ranked[0][0]]
+        for domain, hits in ranked[1:max_domains]:
+            if hits >= min_secondary_hits:
+                selected.append(domain)
+        return selected
 
-    def _classify_domain_with_llm(self, content: str, llm: LLMProvider) -> str | None:
+    def _classify_domain_with_llm(
+        self,
+        content: str,
+        llm: LLMProvider,
+        candidate_domains: list[str] | None = None,
+    ) -> str | None:
+        hint = f" Top vector candidates: {candidate_domains}." if candidate_domains else ""
         system_instruction = (
             "Classify the note into exactly ONE primary domain from this closed list: "
-            f"{list(CONTROLLED_DOMAINS)}. "
-            "Return ONLY a JSON object: {\"domain\": \"<exact_domain_name>\"}."
+            f"{list(CONTROLLED_DOMAINS)}.{hint} "
+            'Return ONLY a JSON object: {"domain": "<exact_domain_name>"}.'
         )
         try:
             raw = llm.generate(prompt=content[:2000], system_instruction=system_instruction)

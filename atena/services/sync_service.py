@@ -9,7 +9,7 @@ from __future__ import annotations
 import contextlib
 import re
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -19,7 +19,7 @@ import frontmatter
 from atena.adapters.json_state_manifest import JsonStateManifest
 from atena.adapters.logger import get_logger
 from atena.adapters.obsidian_vault_storage import ObsidianVaultStorage
-from atena.domain.ports import ClusterIndex, EmbeddingProvider, VaultStorage
+from atena.domain.ports import ClusterIndex, EmbeddingProvider, LLMProvider, VaultStorage
 from atena.services.chunking_service import ChunkingService
 from atena.services.taxonomy_service import TaxonomyService
 
@@ -46,6 +46,8 @@ class SyncReport:
     unchanged: int = 0
     updated: int = 0
     removed: int = 0
+    updated_paths: list[str] = field(default_factory=list)
+    body_changed_paths: list[str] = field(default_factory=list)
 
 
 class VaultSyncService:
@@ -60,6 +62,7 @@ class VaultSyncService:
         chunker: ChunkingService | None = None,
         taxonomy: TaxonomyService | None = None,
         vault_storage: VaultStorage | None = None,
+        llm: LLMProvider | None = None,
     ) -> None:
         self._vault_dir = Path(vault_dir)
         self._manifest = manifest
@@ -68,6 +71,7 @@ class VaultSyncService:
         self._chunker = chunker or ChunkingService()
         self._taxonomy = taxonomy or TaxonomyService()
         self._vault_storage = vault_storage or ObsidianVaultStorage(vault_dir)
+        self._llm = llm
 
     def sync_vault(self) -> SyncReport:
         report = SyncReport()
@@ -122,11 +126,18 @@ class VaultSyncService:
             ]
 
             explicit_domain = str(post.get("domain") or "").strip() or None
+            domain_locked = bool(
+                post.get("domain_locked") or str(post.get("proposal_state") or "").strip().lower() == "confermata"
+            )
             facets = self._taxonomy.infer_facets(
                 post.content,
                 raw_cats,
                 rel_parents,
+                llm=self._llm,
                 explicit_domain=explicit_domain,
+                embedding_provider=self._embeddings,
+                cluster_index=self._cluster_index,
+                domain_locked=domain_locked,
             )
             if "Knowledge/Categories" in rel_path:
                 hub_domain = self._taxonomy.normalize_categories([file_path.stem], [])[0]
@@ -137,6 +148,8 @@ class VaultSyncService:
                     if cat and cat not in ("Categories", "Knowledge"):
                         category_map.setdefault(cat, set()).add(file_path.stem)
 
+            cleaned_body_preview = self._strip_inline_hashtags(post.content, rel_path)
+            body_hash = self._manifest.compute_hash(cleaned_body_preview.strip())
             content_hash = self._manifest.compute_hash(raw_text)
             if entry and entry.get("content_hash") == content_hash:
                 mtime = datetime.fromtimestamp(stat.st_mtime).isoformat()
@@ -149,9 +162,12 @@ class VaultSyncService:
                     file_size=stat.st_size,
                     mtime_ns=stat.st_mtime_ns,
                     categories=cat_pure,
+                    body_hash=body_hash,
                 )
                 report.unchanged += 1
                 continue
+
+            body_unchanged = bool(entry and entry.get("body_hash") == body_hash)
 
             ucm_id = str(post.get("id") or f"ucm-vault-{uuid.uuid4().hex[:8]}")
 
@@ -224,7 +240,7 @@ class VaultSyncService:
             new_metadata["timestamp"] = timestamp_val
 
             post.metadata = new_metadata
-            post.content = self._strip_inline_hashtags(post.content, rel_path)
+            post.content = cleaned_body_preview
             updated_text = frontmatter.dumps(post, sort_keys=False)
             if updated_text != raw_text:
                 try:
@@ -234,6 +250,24 @@ class VaultSyncService:
                     continue
                 raw_text = updated_text
                 content_hash = self._manifest.compute_hash(raw_text)
+
+            # Skip ChromaDB re-embedding when only YAML frontmatter changed.
+            if body_unchanged:
+                final_stat = file_path.stat()
+                mtime = datetime.fromtimestamp(final_stat.st_mtime).isoformat()
+                self._manifest.save_entry(
+                    rel_path,
+                    ucm_id,
+                    content_hash,
+                    mtime,
+                    status="indexed",
+                    file_size=final_stat.st_size,
+                    mtime_ns=final_stat.st_mtime_ns,
+                    categories=cat_pure,
+                    body_hash=body_hash,
+                )
+                report.unchanged += 1
+                continue
 
             # Index Parent-Child chunks in ChromaDB so retrieval matches localized sections
             clean_body = self._sanitize_for_embedding(post.content, file_path.stem, post.metadata)
@@ -281,8 +315,11 @@ class VaultSyncService:
                 file_size=final_stat.st_size,
                 mtime_ns=final_stat.st_mtime_ns,
                 categories=cat_pure,
+                body_hash=body_hash,
             )
             report.updated += 1
+            report.updated_paths.append(rel_path)
+            report.body_changed_paths.append(rel_path)
             cats_md = ", ".join(f"`{c}`" for c in cat_pure)
             log_entries.append(f"- Processed `{file_path.stem}` -> Domain: `{facets.domain}`, Categories: {cats_md}")
 

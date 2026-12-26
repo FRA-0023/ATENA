@@ -96,6 +96,10 @@ class StateManifest(Protocol):
         content_hash: str,
         modified_timestamp: str,
         status: str = "indexed",
+        file_size: int | None = None,
+        mtime_ns: int | None = None,
+        categories: list[str] | None = None,
+        body_hash: str | None = None,
     ) -> None: ...
 
     def remove_entry(self, relative_path: str) -> None: ...

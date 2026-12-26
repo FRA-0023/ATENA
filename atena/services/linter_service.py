@@ -46,10 +46,66 @@ class ConsolidationCandidate:
 
 
 @dataclass
+class FreshnessIssue:
+    file_name: str
+    path: str
+    volatility: str
+    issue: str
+    review_date: str | None = None
+
+
+@dataclass
+class FreshnessCandidate:
+    file_name: str
+    path: str
+    signals: list[str] = field(default_factory=list)
+
+
+_VOLATILE_SOURCE_RE = re.compile(
+    r"(https?://(?:www\.)?(?:vercel|stripe|openai|anthropic|ai\.google\.dev|deepseek|"
+    r"cloudflare|oracle|supabase|neon|sentry|posthog|agenziaentrate|inps|eur-lex|"
+    r"github\.com/features/copilot/plans|cursor\.com/pricing|mistral\.ai))",
+    re.IGNORECASE,
+)
+
+
+def evaluate_freshness_warning(post: frontmatter.Post, today: date | None = None) -> tuple[str, str, str | None] | None:
+    """Return (volatility, message, review_iso) when a tagged note is overdue, due soon, or unverified."""
+    volatility = str(post.get("volatility") or "").strip().lower()
+    if volatility not in ("high", "medium"):
+        return None
+    ref_day = today or date.today()
+    ver_status = str(post.get("verification_status") or "").strip().lower()
+    rev_raw = post.get("data_review") or post.get("review_date")
+    rev_iso: str | None = None
+    days_left: int | None = None
+    if rev_raw:
+        try:
+            rev_dt = rev_raw if isinstance(rev_raw, date) else date.fromisoformat(str(rev_raw)[:10])
+            rev_iso = rev_dt.isoformat()
+            days_left = (rev_dt - ref_day).days
+        except Exception:
+            return (volatility, f"Invalid data_review format: {rev_raw}.", str(rev_raw))
+
+    if days_left is not None and days_left < 0:
+        return (volatility, f"OVERDUE by {abs(days_left)} day(s) (review date: {rev_iso}).", rev_iso)
+    if days_left == 0:
+        return (volatility, f"DUE TODAY ({rev_iso}): verify against primary sources.", rev_iso)
+    if days_left is not None and days_left <= 7:
+        return (volatility, f"DUE SOON in {days_left} day(s) ({rev_iso}).", rev_iso)
+    if volatility == "high" and ver_status == "unverified":
+        due_txt = f" (review by {rev_iso})" if rev_iso else ""
+        return (volatility, f"High-volatility note pending verification against primary sources{due_txt}.", rev_iso)
+    return None
+
+
+@dataclass
 class LintReport:
     total_notes_scanned: int = 0
     dangling_links: list[DanglingLink] = field(default_factory=list)
     decision_issues: list[DecisionIssue] = field(default_factory=list)
+    freshness_issues: list[FreshnessIssue] = field(default_factory=list)
+    freshness_candidates: list[FreshnessCandidate] = field(default_factory=list)
     orphan_notes: list[str] = field(default_factory=list)
     consolidation_candidates: list[ConsolidationCandidate] = field(default_factory=list)
     implicit_decisions: list[str] = field(default_factory=list)
@@ -94,7 +150,32 @@ class LintReport:
                 "",
                 "---",
                 "",
-                f"## 3. Orphan Notes ({len(self.orphan_notes)})",
+                f"## 3. Freshness & Verification Audit ({len(self.freshness_issues)} issues)",
+            ]
+        )
+        if not self.freshness_issues:
+            lines.append("*All tracked volatile notes are verified and within review schedule.*")
+        else:
+            for fi in self.freshness_issues:
+                lines.append(f"- **`{fi.file_name}`** (`{fi.volatility}`): {fi.issue}")
+
+        if self.freshness_candidates:
+            lines.extend(
+                [
+                    "",
+                    "### Passive Volatility Candidates (manual review suggested)",
+                ]
+            )
+            for fc in self.freshness_candidates:
+                sigs = ", ".join(fc.signals[:3])
+                lines.append(f"- **`{fc.file_name}`** (`{fc.path}`): detects `{sigs}`")
+
+        lines.extend(
+            [
+                "",
+                "---",
+                "",
+                f"## 4. Orphan Notes ({len(self.orphan_notes)})",
             ]
         )
         if not self.orphan_notes:
@@ -199,15 +280,39 @@ class LinterService:
                                 DecisionIssue(file_name=stem, path=rel_path, issue=f"Invalid review_date: {rev_raw}")
                             )
 
+            # Audit time-sensitive notes explicitly tagged with volatility
+            fresh_alert = evaluate_freshness_warning(post, today=today)
+            if fresh_alert is not None:
+                vol, msg, rev_iso = fresh_alert
+                report.freshness_issues.append(
+                    FreshnessIssue(
+                        file_name=stem,
+                        path=rel_path,
+                        volatility=vol,
+                        issue=msg,
+                        review_date=rev_iso,
+                    )
+                )
+            elif not post.get("volatility") and any(
+                rel_path.startswith(f"Knowledge/{f}/")
+                for f in ("Agents", "Business Strategy", "Business & Strategy", "Career", "Projects", "Decisions")
+            ):
+                hits = sorted({m.group(1).lower() for m in _VOLATILE_SOURCE_RE.finditer(post.content)})
+                if hits:
+                    report.freshness_candidates.append(
+                        FreshnessCandidate(file_name=stem, path=rel_path, signals=hits)
+                    )
+
         for target, refs in dangling_map.items():
             report.dangling_links.append(
                 DanglingLink(target=target, referenced_in=sorted(refs), count=len(refs))
             )
         report.dangling_links.sort(key=lambda x: x.count, reverse=True)
 
-        for _path, stem, _post in notes_data:
+        for path, stem, _post in notes_data:
             low = stem.lower()
-            if stem in ("Home", "000_Hub_Semantico", "Vault_Health_Report"):
+            rel_path = path.relative_to(self._vault_dir).as_posix()
+            if "Knowledge/Categories" in rel_path or stem in ("Home", "000_Hub_Semantico", "Vault_Health_Report", "log"):
                 continue
             if outbound_counts.get(low, 0) == 0 and inbound_counts.get(low, 0) == 0:
                 report.orphan_notes.append(stem)
