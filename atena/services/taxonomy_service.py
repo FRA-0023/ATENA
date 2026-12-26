@@ -51,7 +51,8 @@ SYNONYM_MAP: dict[str, str] = {
     "artificial intelligence": "Artificial Intelligence & ML",
     "artificial intelligence & ml": "Artificial Intelligence & ML",
     "machine learning": "Artificial Intelligence & ML",
-    "technology": "Software & Agents",
+    "text mining and search": "Artificial Intelligence & ML",
+    "information retrieval": "Artificial Intelligence & ML",
     "agents": "Software & Agents",
     "atena": "Software & Agents",
     "guida agentica": "Software & Agents",
@@ -62,6 +63,7 @@ SYNONYM_MAP: dict[str, str] = {
     "data management": "Data Science & Analytics",
     "data analysis": "Data Science & Analytics",
     "data strategy": "Data Science & Analytics",
+    "data visualization": "Data Science & Analytics",
     "big data": "Data Science & Analytics",
     "statistical modelling": "Data Science & Analytics",
     "time series analysis": "Data Science & Analytics",
@@ -75,10 +77,14 @@ SYNONYM_MAP: dict[str, str] = {
     "econometrics": "Data Science & Analytics",
     "macroeconomia": "Economics & Finance",
     "microeconomia": "Economics & Finance",
+    "politica economica": "Economics & Finance",
     "investments": "Economics & Finance",
     "business": "Business & Strategy",
     "business strategy": "Business & Strategy",
     "strategy": "Business & Strategy",
+    "gestione aziendale": "Business & Strategy",
+    "fondamenti di economia aziendale": "Business & Strategy",
+    "enterprise architectures": "Business & Strategy",
     "projects": "Business & Strategy",
     "marketing": "Marketing & Sales",
     "marketers": "Marketing & Sales",
@@ -102,6 +108,8 @@ SYNONYM_MAP: dict[str, str] = {
     "time": "Cognitive Sciences & Growth",
     "action": "Cognitive Sciences & Growth",
     "juridical and social issues in information society": "Law & Society",
+    "diritto pubblico e dell'informatica": "Law & Society",
+    "diritto pubblico e dell’informatica": "Law & Society",
     "culture and society": "Law & Society",
     "literature and art": "General Knowledge",
 }
@@ -335,7 +343,7 @@ class TaxonomyService:
         top_k: int = 5,
         min_confidence: float = 0.62,
         min_margin: float = 0.05,
-        secondary_threshold: float = 0.60,
+        secondary_threshold: float = 0.68,
     ) -> tuple[list[str], bool]:
         """Classify domains from vector neighborhood similarity and report confidence."""
         if cluster_index is None:
@@ -377,19 +385,28 @@ class TaxonomyService:
             selected.append(ranked[1][0])
         return selected, is_confident
 
-    def infer_domains_from_keywords(self, content: str, max_domains: int = 2) -> list[str]:
+    def infer_domains_from_keywords(
+        self,
+        content: str,
+        max_domains: int = 2,
+        min_secondary_hits: int = 2,
+    ) -> list[str]:
         """Deterministic keyword-scoring fallback when LLM classification is unavailable."""
         text_lower = content[:4000].lower()
         scores: dict[str, int] = {}
         for domain, keywords in DOMAIN_KEYWORDS.items():
-            hits = sum(1 for kw in keywords if re.search(rf"\b{re.escape(kw)}", text_lower))
+            hits = sum(1 for kw in keywords if re.search(rf"\b{re.escape(kw)}\b", text_lower))
             if hits > 0:
                 scores[domain] = hits
 
         if not scores:
             return []
         ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)
-        return [domain for domain, _ in ranked[:max_domains]]
+        selected = [ranked[0][0]]
+        for domain, hits in ranked[1:max_domains]:
+            if hits >= min_secondary_hits:
+                selected.append(domain)
+        return selected
 
     def _classify_domain_with_llm(
         self,

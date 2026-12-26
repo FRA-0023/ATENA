@@ -149,3 +149,21 @@ def test_infer_facets_respects_domain_locked_metadata() -> None:
     emb.embed.assert_not_called()
     idx.propose_clusters.assert_not_called()
     llm.generate.assert_not_called()
+
+
+def test_keyword_matching_uses_word_boundaries_and_secondary_threshold() -> None:
+    svc = TaxonomyService()
+    inferred = svc.infer_domains_from_keywords(
+        "Strategia per convincere il cliente a raggiungere la vendita con una offerta chiara e una singola api."
+    )
+    assert inferred == ["Marketing & Sales"]
+    assert "Software & Agents" not in inferred
+
+
+def test_synonym_map_covers_unibs_course_folders_without_technology_spillover() -> None:
+    svc = TaxonomyService()
+    assert svc.normalize_domain("Diritto Pubblico e dell’informatica") == "Law & Society"
+    assert svc.normalize_domain("Gestione Aziendale") == "Business & Strategy"
+    assert svc.normalize_domain("Data Visualization") == "Data Science & Analytics"
+    assert svc.normalize_domain("Text Mining and Search") == "Artificial Intelligence & ML"
+    assert svc.normalize_domain("Technology") == "General Knowledge"

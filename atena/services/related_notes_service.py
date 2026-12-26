@@ -19,7 +19,7 @@ from atena.domain.ports import ClusterIndex, EmbeddingProvider, LLMProvider, Sta
 
 logger = get_logger(__name__)
 
-DEFAULT_MAX_RELATED: int = 3
+DEFAULT_MAX_RELATED: int = 5
 DEFAULT_MIN_SCORE: float = 0.58
 DEFAULT_MIN_BRIDGE_SCORE: float = 0.70
 DEFAULT_MIN_FALLBACK_SCORE: float = 0.48
@@ -57,6 +57,7 @@ class RelatedNotesService:
         llm_provider: LLMProvider | None = None,
         max_per_series: int | None = None,
         relative_gap: float = DEFAULT_RELATIVE_GAP,
+        llm_failure_threshold: int = 3,
     ) -> None:
         self._vault_dir = Path(vault_dir)
         self._cluster_index = cluster_index
@@ -72,9 +73,14 @@ class RelatedNotesService:
         )
         self._vault_storage = vault_storage or ObsidianVaultStorage(str(self._vault_dir))
         self._llm_provider = llm_provider
-        # Soft series cap applies only in vector-only mode; LLM verification decides semantic validity directly.
-        self._max_per_series = max_per_series
+        # Apply anti-noise series cap in vector-only mode; LLM verification decides semantic validity directly.
+        self._max_per_series = max_per_series if max_per_series is not None else (
+            None if llm_provider is not None else DEFAULT_MAX_PER_SERIES
+        )
         self._relative_gap = relative_gap
+        self._llm_failure_threshold = max(1, int(llm_failure_threshold))
+        self._consecutive_llm_failures = 0
+        self._llm_circuit_open = False
 
     def _build_note_maps(
         self,
@@ -136,67 +142,85 @@ class RelatedNotesService:
             all_categories_map=id_to_all_cats,
         )
 
-    def recalculate_all(self) -> dict[str, int]:
-        """Recompute `related` wikilinks for all indexed vault notes."""
-        id_to_note, id_to_all_cats = self._build_note_maps()
+    def _update_note_links(
+        self,
+        ucm_id: str,
+        path: Path,
+        categories: list[str],
+        id_to_note: dict[str, tuple[Path, list[str], float]],
+        id_to_all_cats: dict[str, set[str]],
+    ) -> str:
+        embedding = self._cluster_index.get_embedding(ucm_id)
+        if not embedding:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+            embedding = self._embeddings.embed(text[:3500])
 
+        final_related = self._find_diversified_related(
+            current_ucm_id=ucm_id,
+            embedding=embedding,
+            current_categories=categories,
+            id_to_note=id_to_note,
+            all_categories_map=id_to_all_cats,
+        )
+
+        file_text = path.read_text(encoding="utf-8", errors="ignore")
+        post = frontmatter.loads(file_text)
+        if post.get("related_locked"):
+            return "skipped"
+        old_links = post.get("related") or []
+        new_links = [f"[[{r}]]" for r in final_related]
+
+        state_changed = False
+        if new_links:
+            if post.get("stato_consolidamento") == "alone":
+                post["stato_consolidamento"] = "nucleo"
+                state_changed = True
+            if post.get("consolidation_state") == "alone":
+                post["consolidation_state"] = "nucleo"
+                state_changed = True
+
+        if new_links != old_links or state_changed:
+            if new_links:
+                post["related"] = new_links
+            else:
+                post.metadata.pop("related", None)
+            new_text = frontmatter.dumps(post, sort_keys=False)
+            path.write_text(new_text, encoding="utf-8")
+
+            # Sync manifest hashes and stat immediately so the next incremental sync skips this file.
+            rel_path = path.relative_to(self._vault_dir).as_posix()
+            prev = self._manifest.get_entry(rel_path) or {}
+            new_hash = self._manifest.compute_hash(new_text)
+            body_hash = self._manifest.compute_hash(post.content.strip())
+            stat = path.stat()
+            mtime_iso = datetime.fromtimestamp(stat.st_mtime).isoformat()
+            self._manifest.save_entry(
+                rel_path,
+                ucm_id,
+                new_hash,
+                mtime_iso,
+                status="indexed",
+                file_size=stat.st_size,
+                mtime_ns=stat.st_mtime_ns,
+                categories=prev.get("categories"),
+                body_hash=body_hash,
+            )
+            return "updated"
+        return "skipped"
+
+    def _run_recalculation(
+        self,
+        id_to_note: dict[str, tuple[Path, list[str], float]],
+        id_to_all_cats: dict[str, set[str]],
+        target_ids: list[str],
+    ) -> dict[str, int]:
         counts = {"updated": 0, "skipped": 0, "errors": 0}
-        total_notes = len(id_to_note)
-
-        for idx, (ucm_id, (path, categories, _weight)) in enumerate(id_to_note.items(), start=1):
+        total_notes = len(target_ids)
+        for idx, ucm_id in enumerate(target_ids, start=1):
+            path, categories, _weight = id_to_note[ucm_id]
             try:
-                embedding = self._cluster_index.get_embedding(ucm_id)
-                if not embedding:
-                    text = path.read_text(encoding="utf-8", errors="ignore")
-                    embedding = self._embeddings.embed(text[:3500])
-
-                final_related = self._find_diversified_related(
-                    current_ucm_id=ucm_id,
-                    embedding=embedding,
-                    current_categories=categories,
-                    id_to_note=id_to_note,
-                    all_categories_map=id_to_all_cats,
-                )
-
-                file_text = path.read_text(encoding="utf-8", errors="ignore")
-                post = frontmatter.loads(file_text)
-                if post.get("related_locked"):
-                    counts["skipped"] += 1
-                    continue
-                old_links = post.get("related") or []
-                new_links = [f"[[{r}]]" for r in final_related]
-
-                state_changed = False
-                if new_links:
-                    if post.get("stato_consolidamento") == "alone":
-                        post["stato_consolidamento"] = "nucleo"
-                        state_changed = True
-                    if post.get("consolidation_state") == "alone":
-                        post["consolidation_state"] = "nucleo"
-                        state_changed = True
-
-                if new_links != old_links or state_changed:
-                    if new_links:
-                        post["related"] = new_links
-                    else:
-                        post.metadata.pop("related", None)
-                    new_text = frontmatter.dumps(post, sort_keys=False)
-                    path.write_text(new_text, encoding="utf-8")
-
-                    # Sync manifest hash immediately so the next incremental sync skips this file
-                    new_hash = self._manifest.compute_hash(new_text)
-                    mtime_iso = datetime.fromtimestamp(path.stat().st_mtime).isoformat()
-                    self._manifest.save_entry(
-                        path.relative_to(self._vault_dir).as_posix(),
-                        ucm_id,
-                        new_hash,
-                        mtime_iso,
-                        status="indexed",
-                    )
-                    counts["updated"] += 1
-                else:
-                    counts["skipped"] += 1
-
+                outcome = self._update_note_links(ucm_id, path, categories, id_to_note, id_to_all_cats)
+                counts[outcome] += 1
             except Exception as err:
                 logger.warning("Error processing '%s': %s", path.name, err)
                 counts["errors"] += 1
@@ -210,8 +234,37 @@ class RelatedNotesService:
                     counts["skipped"],
                     counts["errors"],
                 )
-
         return counts
+
+    def recalculate_all(self) -> dict[str, int]:
+        """Recompute `related` wikilinks for all indexed vault notes."""
+        id_to_note, id_to_all_cats = self._build_note_maps()
+        return self._run_recalculation(id_to_note, id_to_all_cats, list(id_to_note.keys()))
+
+    def recalculate_for_paths(self, target_paths: list[str] | set[str]) -> dict[str, int]:
+        """Recompute `related` wikilinks only for the specified vault-relative or absolute paths."""
+        if not target_paths:
+            return {"updated": 0, "skipped": 0, "errors": 0}
+        normalized_targets: set[str] = set()
+        for raw in target_paths:
+            p = Path(raw)
+            if p.is_absolute():
+                try:
+                    normalized_targets.add(p.resolve().relative_to(self._vault_dir.resolve()).as_posix())
+                except ValueError:
+                    continue
+            else:
+                normalized_targets.add(Path(raw).as_posix().lstrip("./"))
+
+        id_to_note, id_to_all_cats = self._build_note_maps()
+        target_ids = [
+            ucm_id
+            for ucm_id, (path, _cats, _w) in id_to_note.items()
+            if path.relative_to(self._vault_dir).as_posix() in normalized_targets
+        ]
+        if not target_ids:
+            return {"updated": 0, "skipped": 0, "errors": 0}
+        return self._run_recalculation(id_to_note, id_to_all_cats, target_ids)
 
     def _find_diversified_related(
         self,
@@ -356,6 +409,8 @@ class RelatedNotesService:
             'Return ONLY JSON: {"keep": [1, 3]}\n\n'
             "Candidates:\n" + "\n\n".join(blocks)
         )
+        if self._llm_circuit_open:
+            return None
         try:
             raw = self._llm_provider.generate(prompt=prompt)
             if "{" not in raw or "}" not in raw:
@@ -364,7 +419,20 @@ class RelatedNotesService:
             keep_ids = data.get("keep")
             if not isinstance(keep_ids, list):
                 return None
+            self._consecutive_llm_failures = 0
             return {valid_indices[str(i)] for i in keep_ids if str(i) in valid_indices}
         except Exception as exc:
-            logger.warning("LLM related-pair verification skipped for '%s': %s", current_ucm_id, exc)
+            self._consecutive_llm_failures += 1
+            logger.warning(
+                "LLM related-pair verification skipped for '%s' (%d/%d): %s",
+                current_ucm_id,
+                self._consecutive_llm_failures,
+                self._llm_failure_threshold,
+                exc,
+            )
+            if self._consecutive_llm_failures >= self._llm_failure_threshold:
+                self._llm_circuit_open = True
+                logger.warning(
+                    "LLM circuit breaker opened in RelatedNotesService; continuing in vector-only mode."
+                )
             return None

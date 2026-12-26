@@ -46,3 +46,29 @@ def test_unreferenced_old_note_decays_to_archived(tmp_path: Path) -> None:
     assert report.archived == 1
     assert report.updated == 1
     assert idx.updated_meta["ucm-stale"]["stato_vita"] == NoteLifecycleState.ARCHIVED.value
+
+
+def test_contradicts_edge_protects_target_from_decay(tmp_path: Path) -> None:
+    vault_dir = tmp_path / "vault"
+    vault_dir.mkdir()
+    old_ts = (datetime.now() - timedelta(days=250)).isoformat()
+    target = vault_dir / "Old_Claim.md"
+    target.write_text(
+        f"---\nid: ucm-old\ntimestamp: '{old_ts}'\n---\n\n# Old Claim\nOriginal hypothesis.\n",
+        encoding="utf-8",
+    )
+    challenger = vault_dir / "New_Claim.md"
+    challenger.write_text(
+        f"---\nid: ucm-new\ntimestamp: '{datetime.now().isoformat()}'\ncontradicts:\n- '[[Old_Claim]]'\n---\n\n# New Claim\nRefutes old claim.\n",
+        encoding="utf-8",
+    )
+
+    manifest = JsonStateManifest(str(tmp_path / "manifest.json"))
+    idx = MockClusterIndex()
+    svc = NoteLifecycleService(vault_dir=vault_dir, cluster_index=idx, manifest=manifest)
+    report = svc.analyze_and_update_lifecycle()
+
+    assert report.active == 2
+    assert report.archived == 0
+    assert report.updated == 0
+

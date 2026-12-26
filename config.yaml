@@ -5,7 +5,7 @@ vault_dir: "./vault"
 chroma_dir: "./data/chroma_v2"
 chroma_collection: "ucm_chunks"
 embedding_model: "bge-m3"
-max_related: 3
+max_related: 5
 min_similarity_score: 0.58
 enable_hyde: true
 enable_rerank: true

@@ -249,12 +249,18 @@ class ObsidianVaultStorage:
         post["tags"] = [t for t in clean_topics if t]
         post["consolidation_state"] = ucm.consolidation_state.value
         post["proposal_state"] = ucm.proposal_state.value
-        post["relations"] = [
-            {"type": r.relation_type.value, "target": r.target_id} for r in ucm.relations
-        ]
-        post["proposed_clusters"] = [
-            {"cluster": p.cluster, "score": p.score} for p in ucm.proposed_clusters
-        ]
+        if ucm.relations:
+            post["relations"] = [
+                {"type": r.relation_type.value, "target": r.target_id} for r in ucm.relations
+            ]
+        else:
+            post.metadata.pop("relations", None)
+        if ucm.proposed_clusters:
+            post["proposed_clusters"] = [
+                {"cluster": p.cluster, "score": p.score} for p in ucm.proposed_clusters
+            ]
+        else:
+            post.metadata.pop("proposed_clusters", None)
         # Keep infrastructure keys at the bottom of frontmatter
         post["origin"] = ucm.origin
         post["id"] = ucm.id

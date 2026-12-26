@@ -11,13 +11,10 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY atena ./atena
-COPY static ./static
-COPY api.py atena_cli.py config.yaml ./
+COPY atena_cli.py sync_vault.py migrate_vault.py recalculate_related.py manage_lifecycle.py lint_vault.py config.yaml ./
 
 RUN mkdir -p /app/data /app/vault && chown -R appuser:appuser /app
 
 USER appuser
 
-EXPOSE 8000
-
-CMD ["uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["python", "atena_cli.py", "--help"]

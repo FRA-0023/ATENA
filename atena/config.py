@@ -32,7 +32,7 @@ def load_config() -> dict[str, Any]:
         "chroma_dir": os.getenv("CHROMA_DIR", "./data/chroma_v2"),
         "chroma_collection": os.getenv("CHROMA_COLLECTION", "ucm_chunks"),
         "embedding_model": os.getenv("EMBEDDING_MODEL", "bge-m3"),
-        "max_related": int(os.getenv("MAX_RELATED", "3")),
+        "max_related": int(os.getenv("MAX_RELATED", "5")),
         "min_similarity_score": float(os.getenv("MIN_SIMILARITY_SCORE", "0.58")),
         "enable_hyde": _parse_bool(os.getenv("ENABLE_HYDE"), True),
         "enable_rerank": _parse_bool(os.getenv("ENABLE_RERANK"), True),

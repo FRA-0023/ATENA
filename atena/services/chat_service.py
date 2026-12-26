@@ -27,6 +27,7 @@ from atena.domain.ports import (
     VaultStorage,
 )
 from atena.services.chunking_service import ChunkingService
+from atena.services.linter_service import evaluate_freshness_warning
 
 logger = get_logger(__name__)
 
@@ -326,9 +327,14 @@ class ChatService:
                 parent_key = (ucm_id, parent_heading)
                 if parent_key not in seen_parent_keys:
                     seen_parent_keys.add(parent_key)
+                    freshness_line = ""
+                    if ucm.raw_post is not None:
+                        fw = evaluate_freshness_warning(ucm.raw_post)
+                        if fw is not None:
+                            freshness_line = f"[FRESHNESS WARNING: {fw[0]}] {fw[1]}\n"
                     context_parts.append(
                         f"--- NOTE: {filename} | SECTION: {parent_heading} ---\n"
-                        f"{parent_body}\n"
+                        f"{freshness_line}{parent_body}\n"
                         f"--- END SECTION ---"
                     )
 

@@ -8,6 +8,7 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import date
 from pathlib import Path
 
 from atena.adapters.chroma_cluster_index import ChromaClusterIndex
@@ -16,6 +17,7 @@ from atena.adapters.logger import get_logger
 from atena.adapters.ollama_embeddings import OllamaEmbeddingProvider
 from atena.adapters.ollama_lifecycle import OllamaManager
 from atena.config import load_config
+from atena.services.linter_service import LinterService
 from atena.services.related_notes_service import RelatedNotesService
 from atena.services.sync_service import VaultSyncService
 
@@ -37,7 +39,7 @@ def _single_instance_lock(lock_path: Path) -> Iterator[bool]:
         else:
             import fcntl
 
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)  # type: ignore[attr-defined]
         locked = True
     except OSError:
         handle.close()
@@ -57,7 +59,7 @@ def _single_instance_lock(lock_path: Path) -> Iterator[bool]:
                 else:
                     import fcntl
 
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)  # type: ignore[attr-defined]
             except OSError:
                 pass
         handle.close()
@@ -104,6 +106,56 @@ def _sync_notion_sources(vault_dir: str) -> None:
         logger.warning("Notion pre-sync skipped (%s).", exc)
 
 
+def _prune_old_backups(data_dir: Path, keep: int = 3) -> None:
+    """Keep only the most recent backup archives/folders inside data_dir."""
+    if not data_dir.exists():
+        return
+    backups = sorted(
+        (
+            p
+            for p in data_dir.iterdir()
+            if (p.suffix == ".zip" and "backup" in p.name.lower())
+            or p.name.endswith(".bak")
+            or ".bak_" in p.name
+            or "_backup_" in p.name
+        ),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for old in backups[keep:]:
+        try:
+            if old.is_dir():
+                shutil.rmtree(old)
+            else:
+                old.unlink()
+            logger.info("Garbage collector removed old backup: %s", old.name)
+        except OSError as exc:
+            logger.warning("Failed to remove old backup %s: %s", old.name, exc)
+
+
+def _run_daily_freshness_audit(vault_dir: str, data_dir: Path) -> None:
+    """Run LinterService once per day inside the existing sync task and log freshness alerts."""
+    stamp_path = data_dir / "last_freshness_audit.txt"
+    today_iso = date.today().isoformat()
+    if stamp_path.exists() and stamp_path.read_text(encoding="utf-8").strip() == today_iso:
+        return
+
+    linter = LinterService(vault_dir=vault_dir)
+    lint_report = linter.run_audit()
+    report_path = linter.save_report(lint_report)
+    stamp_path.write_text(today_iso, encoding="utf-8")
+
+    if lint_report.freshness_issues:
+        for fi in lint_report.freshness_issues:
+            logger.warning("Freshness alert [%s] %s: %s", fi.volatility, fi.file_name, fi.issue)
+    logger.info(
+        "Daily freshness audit saved to %s (%d freshness issues, %d decision issues).",
+        report_path,
+        len(lint_report.freshness_issues),
+        len(lint_report.decision_issues),
+    )
+
+
 def main() -> None:
     config = load_config()
     vault_dir = config["vault_dir"]
@@ -137,38 +189,45 @@ def main() -> None:
                 logger.warning("Gemini tie-breaker disabled for sync_vault (%s).", exc)
 
         logger.info("Initializing sync_vault (loading Ollama and ChromaDB)...")
-        with OllamaManager():
-            logger.info("OllamaManager ready, starting VaultSyncService.")
-            service = VaultSyncService(
-                vault_dir=vault_dir,
-                manifest=manifest,
-                embeddings=embeddings,
-                cluster_index=cluster_index,
-                llm=llm,
-            )
-            report = service.sync_vault()
-            if report.updated > 0 or report.removed > 0:
-                related_service = RelatedNotesService(
+        report = None
+        try:
+            with OllamaManager():
+                logger.info("OllamaManager ready, starting VaultSyncService.")
+                service = VaultSyncService(
                     vault_dir=vault_dir,
-                    cluster_index=cluster_index,
-                    embeddings=embeddings,
                     manifest=manifest,
-                    max_related=int(config.get("max_related", 3)),
-                    min_score=float(config.get("min_similarity_score", 0.58)),
-                    llm_provider=llm,
+                    embeddings=embeddings,
+                    cluster_index=cluster_index,
+                    llm=llm,
                 )
-                rel_counts = related_service.recalculate_all()
-                logger.info(
-                    "Related links refreshed: %d updated, %d skipped, %d errors.",
-                    rel_counts["updated"],
-                    rel_counts["skipped"],
-                    rel_counts["errors"],
-                )
+                report = service.sync_vault()
+                if report.body_changed_paths:
+                    related_service = RelatedNotesService(
+                        vault_dir=vault_dir,
+                        cluster_index=cluster_index,
+                        embeddings=embeddings,
+                        manifest=manifest,
+                        max_related=int(config.get("max_related", 5)),
+                        min_score=float(config.get("min_similarity_score", 0.58)),
+                        llm_provider=llm,
+                    )
+                    rel_counts = related_service.recalculate_for_paths(report.body_changed_paths)
+                    logger.info(
+                        "Related links refreshed for %d body-changed notes: %d updated, %d skipped, %d errors.",
+                        len(report.body_changed_paths),
+                        rel_counts["updated"],
+                        rel_counts["skipped"],
+                        rel_counts["errors"],
+                    )
+        finally:
+            _prune_old_backups(data_dir, keep=3)
+            _run_daily_freshness_audit(vault_dir, data_dir)
 
-        print(
-            f"Sync complete: {report.total_checked} checked, "
-            f"{report.unchanged} unchanged, {report.updated} updated, {report.removed} removed."
-        )
+        if report is not None:
+            print(
+                f"Sync complete: {report.total_checked} checked, "
+                f"{report.unchanged} unchanged, {report.updated} updated, {report.removed} removed."
+            )
 
 
 if __name__ == "__main__":

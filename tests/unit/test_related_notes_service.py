@@ -344,3 +344,60 @@ def test_related_notes_excludes_self_match_from_adaptive_gap_floor(tmp_path: Pat
     assert "[[Cointegration]]" in src_text
     assert "[[ARMA]]" in src_text
     assert "[[WeakNote]]" not in src_text
+
+
+def test_related_notes_recalculate_for_paths_updates_only_selected_note(tmp_path: Path) -> None:
+    vault_dir = tmp_path / "vault"
+    vault_dir.mkdir()
+    (vault_dir / "Target.md").write_text(
+        "---\nid: ucm-src\ndomain: AI\ncategories: ['[[AI]]']\n---\nBody", encoding="utf-8"
+    )
+    (vault_dir / "Untouched.md").write_text(
+        "---\nid: ucm-other\ndomain: AI\ncategories: ['[[AI]]']\n---\nBody", encoding="utf-8"
+    )
+    (vault_dir / "Intra1.md").write_text(
+        "---\nid: ucm-intra-1\ndomain: AI\ncategories: ['[[AI]]']\n---\nBody", encoding="utf-8"
+    )
+
+    manifest = JsonStateManifest(str(tmp_path / "manifest.json"))
+    svc = RelatedNotesService(
+        vault_dir=vault_dir,
+        cluster_index=MockClusterIndex(),
+        embeddings=MockEmbeddingProvider(),
+        manifest=manifest,
+        max_related=3,
+        min_score=0.58,
+    )
+    counts = svc.recalculate_for_paths(["Target.md"])
+    assert counts == {"updated": 1, "skipped": 0, "errors": 0}
+    assert "[[Intra1]]" in (vault_dir / "Target.md").read_text(encoding="utf-8")
+    assert "related:" not in (vault_dir / "Untouched.md").read_text(encoding="utf-8")
+
+
+def test_related_notes_opens_llm_circuit_breaker_after_consecutive_failures(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    vault_dir = tmp_path / "vault"
+    vault_dir.mkdir()
+    for name, uid in [("A.md", "ucm-a"), ("B.md", "ucm-b"), ("C.md", "ucm-c"), ("Intra1.md", "ucm-intra-1")]:
+        (vault_dir / name).write_text(
+            f"---\nid: {uid}\ndomain: AI\ncategories: ['[[AI]]']\n---\nBody", encoding="utf-8"
+        )
+
+    llm = MagicMock()
+    llm.generate.side_effect = RuntimeError("503 UNAVAILABLE")
+    manifest = JsonStateManifest(str(tmp_path / "manifest.json"))
+    svc = RelatedNotesService(
+        vault_dir=vault_dir,
+        cluster_index=MockClusterIndex(),
+        embeddings=MockEmbeddingProvider(),
+        manifest=manifest,
+        max_related=3,
+        min_score=0.58,
+        llm_provider=llm,
+        llm_failure_threshold=2,
+    )
+    counts = svc.recalculate_all()
+    assert counts["errors"] == 0
+    assert llm.generate.call_count == 2
+    assert "[[Intra1]]" in (vault_dir / "C.md").read_text(encoding="utf-8")
