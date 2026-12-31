@@ -27,14 +27,23 @@ class ChromaClusterIndex:
         )
 
     def propose_clusters(self, embedding: list[float], top_k: int = 3) -> list[ClusterProposal]:
-        if self._collection.count() == 0:
+        total = self._collection.count()
+        if total == 0 or top_k <= 0:
             return []
 
-        results = self._collection.query(query_embeddings=[embedding], n_results=top_k)
+        results = self._collection.query(
+            query_embeddings=[embedding],
+            n_results=min(top_k, total),
+        )
+        distances = (results.get("distances") or [[]])[0]
+        metadatas = (results.get("metadatas") or [[]])[0]
         proposals: list[ClusterProposal] = []
-        for distance, meta in zip(results["distances"][0], results["metadatas"][0], strict=False):
+        for distance, meta in zip(distances, metadatas, strict=False):
+            meta_dict = meta or {}
+            # Chunk records store `domain` while legacy document records store `cluster`.
+            label = str(meta_dict.get("cluster") or meta_dict.get("domain") or "")
             proposals.append(
-                ClusterProposal(cluster=meta.get("cluster", ""), score=round(1 - distance, 3))
+                ClusterProposal(cluster=label, score=round(1.0 - float(distance), 3))
             )
         return proposals
 
