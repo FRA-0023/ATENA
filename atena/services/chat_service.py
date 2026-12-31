@@ -299,12 +299,16 @@ class ChatService:
 
         # Stage 2: Precision Reranking on top-20 fused candidates with per-note diversity cap
         candidate_ids: list[str]
-        if self.enable_rerank and self.reranker is not None and chunk_pool:
-            rerank_inputs = [
+        rerank_inputs = (
+            [
                 (cid, chunk_pool[cid]["content"])
                 for cid, _ in fused_candidates
                 if cid in chunk_pool
             ]
+            if self.enable_rerank and self.reranker is not None and chunk_pool
+            else []
+        )
+        if rerank_inputs and self.reranker is not None:
             reranked = self.reranker.rerank(user_query, rerank_inputs, top_k=12)
             candidate_ids = [cid for cid, _ in reranked]
         else:
@@ -388,17 +392,21 @@ class ChatService:
         # Proactive Decision Ledger Check
         try:
             decisions = self.vault_storage.search_notes_by_tag("decision")
-            relevant_decisions = []
+            query_tokens = set(tokenize(" ".join([user_query] + sub_queries)))
+            min_overlap = 1 if len(query_tokens) <= 1 else 2
+            scored_decisions: list[tuple[int, str]] = []
             for dec in decisions:
-                dec_lower = dec.content.lower()
-                if any(q.lower() in dec_lower for q in sub_queries):
-                    dec_name = dec.suggest_filename()
-                    relevant_decisions.append(
-                        f"--- PRIOR STRATEGIC DECISION: {dec_name} ---\n{dec.content[:600]}...\n---"
+                dec_name = dec.suggest_filename()
+                dec_tokens = set(tokenize(f"{dec_name} {dec.content[:1500]}"))
+                overlap = len(query_tokens & dec_tokens)
+                if overlap >= min_overlap:
+                    scored_decisions.append(
+                        (overlap, f"--- PRIOR STRATEGIC DECISION: {dec_name} ---\n{dec.content[:600]}...\n---")
                     )
-            if relevant_decisions:
+            scored_decisions.sort(key=lambda item: item[0], reverse=True)
+            if scored_decisions:
                 context_parts.append(
-                    "--- PRIOR DECISIONS IN LEDGER ---\n" + "\n".join(relevant_decisions[:2])
+                    "--- PRIOR DECISIONS IN LEDGER ---\n" + "\n".join(text for _, text in scored_decisions[:2])
                 )
         except Exception as exc:
             logger.warning("Proactive decision check skipped: %s", exc)

@@ -234,7 +234,17 @@ class LinterService:
                 ):
                     links.add(target)
 
-            for field_key in ("related", "projects", "courses", "extends", "contradicts", "implements", "prerequisite"):
+            for field_key in (
+                "related",
+                "projects",
+                "courses",
+                "extends",
+                "contradicts",
+                "implements",
+                "prerequisite",
+                "derived_from",
+                "leads_to",
+            ):
                 vals: Any = post.get(field_key) or []
                 if isinstance(vals, str):
                     vals = [vals]

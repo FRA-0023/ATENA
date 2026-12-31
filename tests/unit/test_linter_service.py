@@ -29,3 +29,18 @@ def test_linter_detects_dangling_links_orphans_and_overdue_decisions(tmp_path: P
     assert any(d.target == "Missing_Stub" for d in report.dangling_links)
     assert "Isolated" in report.orphan_notes
     assert len(report.decision_issues) == 1
+
+
+def test_linter_treats_derived_from_and_leads_to_as_graph_links(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "Source_Note.md").write_text("---\nid: ucm-1\n---\n# Source\nBody.\n", encoding="utf-8")
+    (vault / "Derived_Decision.md").write_text(
+        "---\nid: ucm-2\nderived_from:\n- '[[Source_Note]]'\n---\n# Derived\nBody.\n",
+        encoding="utf-8",
+    )
+
+    report = LinterService(vault).run_audit()
+    assert "Source_Note" not in report.orphan_notes
+    assert "Derived_Decision" not in report.orphan_notes
+

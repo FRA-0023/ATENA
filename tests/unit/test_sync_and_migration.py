@@ -217,3 +217,40 @@ def test_sync_skips_reembedding_on_frontmatter_only_edit(tmp_path: Path) -> None
     assert third.updated == 0
     assert third.body_changed_paths == []
     assert len(idx.registered_chunks) == chunks_before_edit
+
+
+def test_sync_handles_scalar_string_projects_and_courses_without_char_splitting(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    note = vault / "Scalar_Meta.md"
+    note.write_text(
+        "---\ncategories:\n- '[[Software & Agents]]'\nprojects: ATENA\ncourses: Econometrics\n---\n\n# Scalar\nBody.\n",
+        encoding="utf-8",
+    )
+
+    manifest = JsonStateManifest(str(tmp_path / "manifest.json"))
+    idx = MockClusterIndex()
+    svc = VaultSyncService(str(vault), manifest, MockEmbeddingProvider(), idx)
+    report = svc.sync_vault()
+
+    assert report.updated == 1
+    rendered = note.read_text(encoding="utf-8")
+    assert "[[ATENA]]" in rendered
+    assert "[[Econometrics]]" in rendered
+    assert "'[[A]]'" not in rendered
+
+
+def test_manifest_batch_coalesces_disk_writes_and_persists_on_exit(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    manifest = JsonStateManifest(str(tmp_path / "manifest.json"))
+    with patch.object(manifest, "_save", wraps=manifest._save) as spy_save:
+        with manifest.batch(flush_every=10):
+            for idx in range(5):
+                manifest.save_entry(f"note_{idx}.md", f"ucm-{idx}", f"hash-{idx}", "2026-01-01T00:00:00")
+            assert spy_save.call_count == 0
+        assert spy_save.call_count == 1
+
+    reloaded = JsonStateManifest(str(tmp_path / "manifest.json"))
+    assert len(reloaded.list_all()) == 5
+

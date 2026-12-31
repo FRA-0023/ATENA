@@ -7,6 +7,7 @@ from pathlib import Path
 
 from atena.adapters.chroma_cluster_index import ChromaClusterIndex
 from atena.adapters.json_state_manifest import JsonStateManifest
+from atena.adapters.obsidian_vault_storage import ObsidianVaultStorage
 from atena.adapters.ollama_embeddings import OllamaEmbeddingProvider
 from atena.adapters.ollama_lifecycle import OllamaManager
 from atena.config import load_config
@@ -45,10 +46,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def _find_changed_note_paths(vault_dir: Path, manifest: JsonStateManifest) -> list[str]:
     changed: list[str] = []
-    for path in vault_dir.rglob("*.md"):
+    storage = ObsidianVaultStorage(str(vault_dir))
+    for path in storage.iter_note_paths(exclude_hubs=True, exclude_categories=True):
         rel_path = path.relative_to(vault_dir).as_posix()
-        if "Knowledge/Categories/" in rel_path or path.stem in {"000_Hub_Semantico", "Home"}:
-            continue
         entry = manifest.get_entry(rel_path)
         if not entry:
             changed.append(rel_path)

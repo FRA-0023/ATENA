@@ -220,3 +220,52 @@ def test_boost_project_candidates_promotes_project_docs_over_logs() -> None:
 
     assert [cid for cid, _ in boosted] == ["proj-1::0", "meta-proj::0", "log-1::0"]
 
+
+def test_chat_matches_prior_decisions_using_token_overlap() -> None:
+    mock_llm = MagicMock()
+    mock_llm.generate.side_effect = [
+        '{"sub_queries": ["What pricing tier fits enterprise B2B SaaS?"], "hyde_passage": "Enterprise pricing relies on value tiers."}',
+        "Answer citing [[SaaS_Pricing_Choice]].",
+    ]
+    mock_emb = MagicMock()
+    mock_emb.embed.return_value = [0.1, 0.2]
+
+    mock_index = MagicMock()
+    mock_index.find_similar_chunks.return_value = [
+        {
+            "chunk_id": "ucm-1::chunk_0",
+            "ucm_id": "ucm-1",
+            "score": 0.9,
+            "parent_heading": "Overview",
+            "content": "Enterprise SaaS packaging notes.",
+            "parent_content": "## Overview\nEnterprise SaaS packaging notes.",
+        }
+    ]
+    note = UCM(id="ucm-1", timestamp=datetime.now(), origin="vault", content="# Packaging\nEnterprise SaaS packaging notes.")
+    decision = UCM(
+        id="dec-pricing",
+        timestamp=datetime.now(),
+        origin="vault",
+        content="# Decision: SaaS Pricing Strategy\n\nChosen usage-based tiering for enterprise accounts.",
+        topics=["decision"],
+    )
+
+    mock_storage = MagicMock()
+    mock_storage.list_all_ucm.return_value = [note, decision]
+    mock_storage.load_ucm.return_value = note
+    mock_storage.search_notes_by_tag.return_value = [decision]
+
+    svc = ChatService(
+        llm=mock_llm,
+        embedding_provider=mock_emb,
+        cluster_index=mock_index,
+        vault_storage=mock_storage,
+        enable_rerank=False,
+    )
+    svc.chat("Which pricing tier should we use for B2B SaaS?")
+
+    synth_prompt = mock_llm.generate.call_args_list[1].kwargs["prompt"]
+    assert "PRIOR DECISIONS IN LEDGER" in synth_prompt
+    assert "Decision_SaaS_Pricing_Strategy" in synth_prompt
+
+

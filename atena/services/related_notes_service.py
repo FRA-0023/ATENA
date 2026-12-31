@@ -6,12 +6,11 @@ graph avoids echo-chamber clustering.
 
 from __future__ import annotations
 
+import contextlib
 import json
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-
-import frontmatter
 
 from atena.adapters.logger import get_logger
 from atena.adapters.obsidian_vault_storage import ObsidianVaultStorage
@@ -81,6 +80,7 @@ class RelatedNotesService:
         self._llm_failure_threshold = max(1, int(llm_failure_threshold))
         self._consecutive_llm_failures = 0
         self._llm_circuit_open = False
+        self._preview_cache: dict[Path, str] = {}
 
     def _build_note_maps(
         self,
@@ -150,10 +150,14 @@ class RelatedNotesService:
         id_to_note: dict[str, tuple[Path, list[str], float]],
         id_to_all_cats: dict[str, set[str]],
     ) -> str:
+        post, file_text = self._vault_storage.read_post(path)
+        self._preview_cache.setdefault(path, file_text[:900])
+        if post.get("related_locked"):
+            return "skipped"
+
         embedding = self._cluster_index.get_embedding(ucm_id)
         if not embedding:
-            text = path.read_text(encoding="utf-8", errors="ignore")
-            embedding = self._embeddings.embed(text[:3500])
+            embedding = self._embeddings.embed((post.content or file_text)[:3500])
 
         final_related = self._find_diversified_related(
             current_ucm_id=ucm_id,
@@ -163,10 +167,6 @@ class RelatedNotesService:
             all_categories_map=id_to_all_cats,
         )
 
-        file_text = path.read_text(encoding="utf-8", errors="ignore")
-        post = frontmatter.loads(file_text)
-        if post.get("related_locked"):
-            return "skipped"
         old_links = post.get("related") or []
         new_links = [f"[[{r}]]" for r in final_related]
 
@@ -184,8 +184,8 @@ class RelatedNotesService:
                 post["related"] = new_links
             else:
                 post.metadata.pop("related", None)
-            new_text = frontmatter.dumps(post, sort_keys=False)
-            path.write_text(new_text, encoding="utf-8")
+            new_text = self._vault_storage.write_post(path, post)
+            self._preview_cache[path] = new_text[:900]
 
             # Sync manifest hashes and stat immediately so the next incremental sync skips this file.
             rel_path = path.relative_to(self._vault_dir).as_posix()
@@ -216,24 +216,31 @@ class RelatedNotesService:
     ) -> dict[str, int]:
         counts = {"updated": 0, "skipped": 0, "errors": 0}
         total_notes = len(target_ids)
-        for idx, ucm_id in enumerate(target_ids, start=1):
-            path, categories, _weight = id_to_note[ucm_id]
-            try:
-                outcome = self._update_note_links(ucm_id, path, categories, id_to_note, id_to_all_cats)
-                counts[outcome] += 1
-            except Exception as err:
-                logger.warning("Error processing '%s': %s", path.name, err)
-                counts["errors"] += 1
+        batch_fn = getattr(self._manifest, "batch", None)
+        batch_ctx = batch_fn() if callable(batch_fn) else contextlib.nullcontext()
+        self._preview_cache.clear()
+        try:
+            with batch_ctx:
+                for idx, ucm_id in enumerate(target_ids, start=1):
+                    path, categories, _weight = id_to_note[ucm_id]
+                    try:
+                        outcome = self._update_note_links(ucm_id, path, categories, id_to_note, id_to_all_cats)
+                        counts[outcome] += 1
+                    except Exception as err:
+                        logger.warning("Error processing '%s': %s", path.name, err)
+                        counts["errors"] += 1
 
-            if idx % 10 == 0 or idx == total_notes:
-                logger.info(
-                    "RelatedLinks progress: %d/%d notes (%d updated, %d skipped, %d errors)",
-                    idx,
-                    total_notes,
-                    counts["updated"],
-                    counts["skipped"],
-                    counts["errors"],
-                )
+                    if idx % 10 == 0 or idx == total_notes:
+                        logger.info(
+                            "RelatedLinks progress: %d/%d notes (%d updated, %d skipped, %d errors)",
+                            idx,
+                            total_notes,
+                            counts["updated"],
+                            counts["skipped"],
+                            counts["errors"],
+                        )
+        finally:
+            self._preview_cache.clear()
         return counts
 
     def recalculate_all(self) -> dict[str, int]:
@@ -373,6 +380,14 @@ class RelatedNotesService:
 
         return combined[: self._max_related]
 
+    def _read_preview(self, path: Path, limit: int) -> str:
+        cached = self._preview_cache.get(path)
+        if cached is not None:
+            return cached[:limit]
+        _, raw_text = self._vault_storage.read_post(path)
+        self._preview_cache[path] = raw_text[:900]
+        return raw_text[:limit]
+
     def _verify_candidates_with_llm(
         self,
         current_ucm_id: str,
@@ -385,8 +400,8 @@ class RelatedNotesService:
             return None
         stem_to_path = {path.stem: path for path, _cats, _w in id_to_note.values()}
         try:
-            src_body = src_entry[0].read_text(encoding="utf-8", errors="ignore")[:900]
-        except OSError:
+            src_body = self._read_preview(src_entry[0], 900)
+        except Exception:
             return None
 
         blocks: list[str] = []
@@ -396,8 +411,8 @@ class RelatedNotesService:
             snippet = ""
             if c_path is not None:
                 try:
-                    snippet = c_path.read_text(encoding="utf-8", errors="ignore")[:350]
-                except OSError:
+                    snippet = self._read_preview(c_path, 350)
+                except Exception:
                     snippet = ""
             valid_indices[str(idx)] = stem
             blocks.append(f"[{idx}] {stem}: {snippet}")

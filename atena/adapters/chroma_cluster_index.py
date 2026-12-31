@@ -121,15 +121,15 @@ class ChromaClusterIndex:
     def get_embedding(self, ucm_id: str) -> list[float] | None:
         """Return the document-level embedding, or fall back to the first chunk embedding."""
         try:
-            res = self._collection.get(ids=[ucm_id], include=["embeddings"])
-            if res and res.get("embeddings") is not None and len(res["embeddings"]) > 0:
-                emb = res["embeddings"][0]
-                if emb is not None and len(emb) > 0:
-                    return list(emb)
-            # Fall back to first indexed chunk if only chunks exist for this UCM
+            # Query by ucm_id metadata first so chunked notes resolve in a single round-trip.
             chunk_res = self._collection.get(where={"ucm_id": ucm_id}, limit=1, include=["embeddings"])
             if chunk_res and chunk_res.get("embeddings") is not None and len(chunk_res["embeddings"]) > 0:
                 emb = chunk_res["embeddings"][0]
+                if emb is not None and len(emb) > 0:
+                    return list(emb)
+            res = self._collection.get(ids=[ucm_id], include=["embeddings"])
+            if res and res.get("embeddings") is not None and len(res["embeddings"]) > 0:
+                emb = res["embeddings"][0]
                 if emb is not None and len(emb) > 0:
                     return list(emb)
         except Exception:
@@ -173,7 +173,7 @@ class ChromaClusterIndex:
     def find_similar_chunks(self, embedding: list[float], top_k: int = 20) -> list[dict[str, Any]]:
         """Query top-K matching child chunks with their parent context and cosine similarity."""
         total = self._collection.count()
-        if total == 0:
+        if total == 0 or top_k <= 0:
             return []
 
         results = self._collection.query(
@@ -195,7 +195,7 @@ class ChromaClusterIndex:
         if not embeddings:
             return []
         total = self._collection.count()
-        if total == 0:
+        if total == 0 or top_k <= 0:
             return [[] for _ in embeddings]
 
         results = self._collection.query(
@@ -219,14 +219,24 @@ class ChromaClusterIndex:
         Max-pooling prevents long multi-topic notes from diluting high-confidence local matches.
         """
         total = self._collection.count()
-        if total == 0:
+        if total == 0 or top_k <= 0:
             return []
 
-        raw_chunks = self.find_similar_chunks(embedding, top_k=min(top_k * 4, total))
+        # Request only metadatas and distances to avoid fetching large chunk document bodies.
+        results = self._collection.query(
+            query_embeddings=[embedding],
+            n_results=min(top_k * 4, total),
+            include=["metadatas", "distances"],
+        )
+        ids = results.get("ids", [[]])[0]
+        distances = results.get("distances", [[]])[0]
+        metadatas = results.get("metadatas", [[]])[0]
+
         best_by_ucm: dict[str, float] = {}
-        for item in raw_chunks:
-            uid = item["ucm_id"]
-            score = item["score"]
+        for cid, dist, meta in zip(ids, distances, metadatas, strict=False):
+            meta_dict = meta or {}
+            uid = str(meta_dict.get("ucm_id") or cid)
+            score = round(1.0 - float(dist), 4)
             if uid not in best_by_ucm or score > best_by_ucm[uid]:
                 best_by_ucm[uid] = score
 

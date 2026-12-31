@@ -98,3 +98,32 @@ def test_storage_blocks_path_traversal_and_handles_invalid_enums(tmp_path: Path)
     loaded = storage.load_ucm("ucm-bad-1")
     assert loaded.consolidation_state == ConsolidationState.ALONE
     assert loaded.proposal_state == ProposalState.CONFIRMED
+
+
+def test_storage_restores_lifecycle_fields_and_syncs_raw_post(tmp_path: Path) -> None:
+    from atena.domain.entities import NoteLifecycleState
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "Dormant.md").write_text(
+        "---\nid: ucm-dormant\ncognitive_weight: 0.3\nlifecycle_state: dormiente\n---\n\n# Dormant\nBody.\n",
+        encoding="utf-8",
+    )
+    storage = ObsidianVaultStorage(str(vault))
+    loaded = storage.load_ucm("ucm-dormant")
+    assert loaded.cognitive_weight == 0.3
+    assert loaded.lifecycle_state == NoteLifecycleState.DORMANT
+
+    fresh = UCM(
+        id="ucm-fresh",
+        timestamp=datetime(2026, 9, 1, 10, 0),
+        origin="unit-test",
+        content="# Fresh\nBody.",
+        cluster=["Software & Agents"],
+    )
+    storage.save_ucm(fresh)
+    assert fresh.raw_post is not None
+    fresh.content = "# Fresh\nUpdated body."
+    storage.update_ucm(fresh)
+    assert fresh.raw_post.content == "# Fresh\nUpdated body."
+

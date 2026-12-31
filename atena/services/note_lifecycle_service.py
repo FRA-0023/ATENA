@@ -6,13 +6,12 @@ weight decay to unreferenced dormant or archived notes.
 
 from __future__ import annotations
 
+import contextlib
 import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-
-import frontmatter
 
 from atena.adapters.logger import get_logger
 from atena.adapters.obsidian_vault_storage import ObsidianVaultStorage
@@ -88,67 +87,69 @@ class NoteLifecycleService:
                 logger.warning("Lifecycle scan skipped '%s': %s", p.name, exc)
 
         now = datetime.now()
-        for stem_lower, (path, post, _raw_text) in note_map.items():
-            report.total += 1
-            ucm_id = post.get("id")
-            if not ucm_id:
-                continue
+        batch_fn = getattr(self._manifest, "batch", None)
+        batch_ctx = batch_fn() if callable(batch_fn) else contextlib.nullcontext()
+        with batch_ctx:
+            for stem_lower, (path, post, _raw_text) in note_map.items():
+                report.total += 1
+                ucm_id = post.get("id")
+                if not ucm_id:
+                    continue
 
-            ts_raw = post.get("timestamp")
-            try:
-                last_dt = datetime.fromisoformat(str(ts_raw)) if ts_raw else datetime.fromtimestamp(path.stat().st_mtime)
-            except Exception:
-                last_dt = datetime.fromtimestamp(path.stat().st_mtime)
+                ts_raw = post.get("timestamp")
+                try:
+                    last_dt = datetime.fromisoformat(str(ts_raw)) if ts_raw else datetime.fromtimestamp(path.stat().st_mtime)
+                except Exception:
+                    last_dt = datetime.fromtimestamp(path.stat().st_mtime)
 
-            inactivity_days = max(0, (now - last_dt).days)
-            inbound_count = inbound_links.get(stem_lower, 0)
+                inactivity_days = max(0, (now - last_dt).days)
+                inbound_count = inbound_links.get(stem_lower, 0)
 
-            dummy = UCM(id=str(ucm_id), timestamp=last_dt, origin="vault", content="")
-            new_weight, new_state = dummy.compute_weight_and_state(
-                inactivity_days=inactivity_days,
-                inbound_links_count=inbound_count,
-                inactivity_threshold_days=self._retention_days,
-                decay_factor=self._decay_factor,
-            )
-
-            if new_state == NoteLifecycleState.ACTIVE:
-                report.active += 1
-            elif new_state == NoteLifecycleState.DORMANT:
-                report.dormant += 1
-            else:
-                report.archived += 1
-
-            old_weight = float(post.get("cognitive_weight", post.get("peso_cognitivo", 1.0)))
-            old_state = str(post.get("lifecycle_state", post.get("stato_vita", NoteLifecycleState.ACTIVE.value)))
-
-            if abs(old_weight - new_weight) > 1e-4 or old_state != new_state.value:
-                post["cognitive_weight"] = new_weight
-                post["lifecycle_state"] = new_state.value
-
-                tags = list(post.get("tags") or [])
-                if new_state == NoteLifecycleState.ARCHIVED and "archived" not in tags:
-                    tags.append("archived")
-                elif new_state == NoteLifecycleState.ACTIVE and "archived" in tags:
-                    tags.remove("archived")
-                if tags:
-                    post["tags"] = tags
-
-                updated_text = frontmatter.dumps(post, sort_keys=False)
-                path.write_text(updated_text, encoding="utf-8")
-
-                new_hash = self._manifest.compute_hash(updated_text)
-                mtime_iso = datetime.fromtimestamp(path.stat().st_mtime).isoformat()
-                self._manifest.save_entry(
-                    path.relative_to(self._vault_dir).as_posix(),
-                    str(ucm_id),
-                    new_hash,
-                    mtime_iso,
-                    status="indexed",
+                dummy = UCM(id=str(ucm_id), timestamp=last_dt, origin="vault", content="")
+                new_weight, new_state = dummy.compute_weight_and_state(
+                    inactivity_days=inactivity_days,
+                    inbound_links_count=inbound_count,
+                    inactivity_threshold_days=self._retention_days,
+                    decay_factor=self._decay_factor,
                 )
-                self._cluster_index.update_metadata(
-                    str(ucm_id),
-                    {"peso": new_weight, "stato_vita": new_state.value},
-                )
-                report.updated += 1
+
+                if new_state == NoteLifecycleState.ACTIVE:
+                    report.active += 1
+                elif new_state == NoteLifecycleState.DORMANT:
+                    report.dormant += 1
+                else:
+                    report.archived += 1
+
+                old_weight = float(post.get("cognitive_weight", post.get("peso_cognitivo", 1.0)))
+                old_state = str(post.get("lifecycle_state", post.get("stato_vita", NoteLifecycleState.ACTIVE.value)))
+
+                if abs(old_weight - new_weight) > 1e-4 or old_state != new_state.value:
+                    post["cognitive_weight"] = new_weight
+                    post["lifecycle_state"] = new_state.value
+
+                    tags = list(post.get("tags") or [])
+                    if new_state == NoteLifecycleState.ARCHIVED and "archived" not in tags:
+                        tags.append("archived")
+                    elif new_state == NoteLifecycleState.ACTIVE and "archived" in tags:
+                        tags.remove("archived")
+                    if tags:
+                        post["tags"] = tags
+
+                    updated_text = self._vault_storage.write_post(path, post)
+
+                    new_hash = self._manifest.compute_hash(updated_text)
+                    mtime_iso = datetime.fromtimestamp(path.stat().st_mtime).isoformat()
+                    self._manifest.save_entry(
+                        path.relative_to(self._vault_dir).as_posix(),
+                        str(ucm_id),
+                        new_hash,
+                        mtime_iso,
+                        status="indexed",
+                    )
+                    self._cluster_index.update_metadata(
+                        str(ucm_id),
+                        {"peso": new_weight, "stato_vita": new_state.value},
+                    )
+                    report.updated += 1
 
         return report

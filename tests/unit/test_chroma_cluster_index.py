@@ -46,3 +46,25 @@ def test_propose_clusters_prefers_legacy_cluster_and_handles_empty_index(tmp_pat
     assert len(proposals) == 1
     assert proposals[0].cluster == "Data Science & Analytics"
     assert index.propose_clusters([0.0, 1.0, 0.0], top_k=0) == []
+
+
+def test_chroma_similarity_guards_nonpositive_top_k_and_resolves_chunk_embeddings(tmp_path: Path) -> None:
+    index = ChromaClusterIndex(db_path=str(tmp_path / "chroma_guards"), collection_name="test_guards")
+    chunk = ChunkRecord(
+        chunk_id="ucm-1::chunk_0",
+        ucm_id="ucm-1",
+        parent_heading="RAG",
+        content="Hybrid retrieval.",
+        parent_content="## RAG\nHybrid retrieval.",
+        metadata={"domain": "Software & Agents", "type": "concept"},
+    )
+    index.register_chunks([chunk], [[1.0, 0.0, 0.0]])
+
+    assert index.find_similar_chunks([1.0, 0.0, 0.0], top_k=0) == []
+    assert index.find_similar_chunks_batch([[1.0, 0.0, 0.0]], top_k=0) == [[]]
+    assert index.find_similar_notes([1.0, 0.0, 0.0], top_k=0) == []
+    assert index.find_similar_notes([1.0, 0.0, 0.0], top_k=2) == [("ucm-1", 1.0)]
+    emb = index.get_embedding("ucm-1")
+    assert emb is not None
+    assert len(emb) == 3
+
