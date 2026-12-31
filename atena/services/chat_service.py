@@ -16,7 +16,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from atena.adapters.bm25_index import BM25Index, reciprocal_rank_fusion, tokenize
+from atena.adapters.bm25_index import (
+    BM25Index,
+    compute_corpus_fingerprint,
+    reciprocal_rank_fusion,
+    tokenize,
+)
 from atena.adapters.logger import get_logger
 from atena.domain.entities import UCM, ConsolidationState, ProposalState
 from atena.domain.ports import (
@@ -162,7 +167,10 @@ class ChatService:
         if not all_ucms:
             return None, {}
 
-        fingerprint = f"{len(all_ucms)}:{sum(len(u.content) for u in all_ucms)}"
+        # Content hash prevents serving stale BM25 stats after equal-length note edits.
+        fingerprint = compute_corpus_fingerprint(
+            (u.id, u.suggest_filename(), u.content) for u in all_ucms
+        )
         if self._bm25_index is not None and self._bm25_fingerprint == fingerprint:
             return self._bm25_index, self._bm25_chunk_pool
 

@@ -7,12 +7,24 @@ that dense embeddings tend to smooth out.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import math
 import os
 import re
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
+
+
+def compute_corpus_fingerprint(entries: Iterable[tuple[str, str, str]]) -> str:
+    """Compute a deterministic SHA-256 fingerprint over (doc_id, title, content) tuples."""
+    digest = hashlib.sha256()
+    for doc_id, title, content in sorted(entries, key=lambda item: item[0]):
+        # Length-prefixing avoids boundary collisions when concatenating adjacent notes.
+        payload = f"{len(doc_id)}:{doc_id}|{len(title)}:{title}|{len(content)}:{content}\n"
+        digest.update(payload.encode("utf-8"))
+    return digest.hexdigest()
 
 
 def tokenize(text: str) -> list[str]:

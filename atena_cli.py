@@ -19,7 +19,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from atena.adapters.bm25_index import BM25Index, reciprocal_rank_fusion
+from atena.adapters.bm25_index import (
+    BM25Index,
+    compute_corpus_fingerprint,
+    reciprocal_rank_fusion,
+)
 from atena.adapters.chroma_cluster_index import ChromaClusterIndex
 from atena.adapters.json_state_manifest import JsonStateManifest
 from atena.adapters.obsidian_vault_storage import ObsidianVaultStorage
@@ -66,22 +70,30 @@ def cmd_search(query: str, top_k: int = 5, as_json: bool = False, hybrid: bool =
 
     if hybrid:
         all_ucms = vault_storage.list_all_ucm()
-        bm25_docs: dict[str, str] = {}
-        for ucm in all_ucms:
-            title = ucm.suggest_filename()
-            for c in chunker.split_note(ucm.id, title, ucm.content):
-                bm25_docs[c.chunk_id] = f"{title} {c.parent_heading} {c.content}"
-                if c.chunk_id not in chunk_pool:
-                    chunk_pool[c.chunk_id] = {
-                        "chunk_id": c.chunk_id,
-                        "ucm_id": c.ucm_id,
-                        "score": 0.0,
-                        "parent_heading": c.parent_heading,
-                        "content": c.content,
-                        "parent_content": c.parent_content,
-                    }
-        bm25 = BM25Index()
-        bm25.index_documents(bm25_docs)
+        fingerprint = compute_corpus_fingerprint(
+            (u.id, u.suggest_filename(), u.content) for u in all_ucms
+        )
+        bm25_cache_path = Path(config["chroma_dir"]).parent / "bm25_index.json"
+        bm25 = BM25Index.load(bm25_cache_path, expected_fingerprint=fingerprint)
+        if bm25 is None:
+            bm25_docs: dict[str, str] = {}
+            for ucm in all_ucms:
+                title = ucm.suggest_filename()
+                for c in chunker.split_note(ucm.id, title, ucm.content):
+                    bm25_docs[c.chunk_id] = f"{title} {c.parent_heading} {c.content}"
+                    if c.chunk_id not in chunk_pool:
+                        chunk_pool[c.chunk_id] = {
+                            "chunk_id": c.chunk_id,
+                            "ucm_id": c.ucm_id,
+                            "score": 0.0,
+                            "parent_heading": c.parent_heading,
+                            "content": c.content,
+                            "parent_content": c.parent_content,
+                        }
+            bm25 = BM25Index()
+            bm25.index_documents(bm25_docs)
+            with contextlib.suppress(OSError):
+                bm25.save(bm25_cache_path, fingerprint=fingerprint)
         bm25_results = bm25.get_scores(query)[: top_k * 4]
         ranked_chunks = reciprocal_rank_fusion(vector_results, bm25_results, top_k=top_k * 3)
     else:
@@ -92,13 +104,22 @@ def cmd_search(query: str, top_k: int = 5, as_json: bool = False, hybrid: bool =
     seen_ucms: set[str] = set()
     for cid, score in ranked_chunks:
         info = chunk_pool.get(cid, {})
-        ucm_id = info.get("ucm_id", cid)
+        ucm_id = info.get("ucm_id") or cid.split("::chunk_", 1)[0]
         if ucm_id in seen_ucms:
             continue
         seen_ucms.add(ucm_id)
         try:
             ucm = vault_storage.load_ucm(ucm_id)
             title = ucm.suggest_filename()
+            # Resolve section metadata lazily for BM25-only cache hits absent from dense hits.
+            if not info:
+                for c in chunker.split_note(ucm.id, title, ucm.content):
+                    if c.chunk_id == cid:
+                        info = {
+                            "parent_heading": c.parent_heading,
+                            "parent_content": c.parent_content,
+                        }
+                        break
             fresh_warn = None
             if ucm.raw_post is not None:
                 fw = evaluate_freshness_warning(ucm.raw_post)

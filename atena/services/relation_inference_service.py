@@ -79,11 +79,15 @@ class RelationInferenceService:
 
     def infer_vault_relations(self, directory_filter: str = "", start_index: int = 1) -> dict[str, int]:
         """Scan notes, locate vector candidates, and classify directional edge types."""
-        note_paths = [
-            p
-            for p in self.vault_storage.iter_note_paths(exclude_hubs=True, exclude_categories=True)
-            if not directory_filter or directory_filter.lower() in str(p.parent).lower()
-        ]
+        # Sort paths so resumable --start-index offsets stay deterministic across OS filesystems.
+        note_paths = sorted(
+            (
+                p
+                for p in self.vault_storage.iter_note_paths(exclude_hubs=True, exclude_categories=True)
+                if not directory_filter or directory_filter.lower() in str(p.parent).lower()
+            ),
+            key=lambda p: p.as_posix(),
+        )
         total_notes = len(note_paths)
         notes_analyzed = 0
         relations_added = 0
