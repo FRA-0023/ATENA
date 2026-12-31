@@ -20,6 +20,7 @@ from atena.domain.entities import (
     UCM,
     ClusterProposal,
     ConsolidationState,
+    NoteLifecycleState,
     ProposalState,
     Relation,
     RelationType,
@@ -147,7 +148,7 @@ class ObsidianVaultStorage:
         filename = self._unique_filename(target_dir, ucm.suggest_filename())
         destination = target_dir / f"{filename}.md"
         self._write_text_atomic(destination, frontmatter.dumps(post, sort_keys=False))
-
+        ucm.raw_post = post
         self._index_ucm_in_memory(ucm, destination)
 
     def _resolve_target_folder(self, clusters: list[str]) -> Path:
@@ -340,6 +341,20 @@ class ObsidianVaultStorage:
         except ValueError:
             prop_state = ProposalState.CONFIRMED
 
+        raw_weight = post.get("cognitive_weight", post.get("peso_cognitivo", 1.0))
+        try:
+            cognitive_weight = float(str(raw_weight))
+        except (TypeError, ValueError):
+            cognitive_weight = 1.0
+
+        life_raw = str(
+            post.get("lifecycle_state") or post.get("stato_vita") or NoteLifecycleState.ACTIVE.value
+        )
+        try:
+            lifecycle_state = NoteLifecycleState(life_raw)
+        except ValueError:
+            lifecycle_state = NoteLifecycleState.ACTIVE
+
         ucm_id = str(post.get("id") or file.stem)
         ucm = UCM(
             id=ucm_id,
@@ -364,6 +379,8 @@ class ObsidianVaultStorage:
             topics=_parse_list("tags"),
             proposed_clusters=proposals,
             relations=relations_list,
+            cognitive_weight=cognitive_weight,
+            lifecycle_state=lifecycle_state,
         )
         ucm.raw_post = post
         return ucm
@@ -411,6 +428,7 @@ class ObsidianVaultStorage:
             merged.update(structured)
             post.metadata = merged
         self._write_text_atomic(path, frontmatter.dumps(post, sort_keys=False))
+        ucm.raw_post = post
         self._index_ucm_in_memory(ucm, path)
 
     def search_notes_by_tag(self, tag: str) -> list[UCM]:

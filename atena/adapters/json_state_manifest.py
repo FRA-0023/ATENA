@@ -66,6 +66,9 @@ class JsonStateManifest:
         self._lock_path = self._path.with_suffix(".lock")
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._cache: dict[str, dict[str, Any]] | None = None
+        self._batch_depth: int = 0
+        self._batch_dirty: int = 0
+        self._batch_flush_every: int = 50
         if not self._path.exists():
             self._save({})
 
@@ -147,13 +150,42 @@ class JsonStateManifest:
         if body_hash is not None:
             entry["body_hash"] = body_hash
         data[relative_path] = entry
-        self._save(data)
+        if self._batch_depth > 0:
+            self._batch_dirty += 1
+            if self._batch_flush_every > 0 and self._batch_dirty >= self._batch_flush_every:
+                self.flush()
+        else:
+            self._save(data)
 
     def remove_entry(self, relative_path: str) -> None:
         data = self._load()
         if relative_path in data:
             del data[relative_path]
-            self._save(data)
+            if self._batch_depth > 0:
+                self._batch_dirty += 1
+                if self._batch_flush_every > 0 and self._batch_dirty >= self._batch_flush_every:
+                    self.flush()
+            else:
+                self._save(data)
+
+    def flush(self) -> None:
+        """Persist buffered manifest mutations atomically to disk."""
+        if self._batch_dirty > 0 and self._cache is not None:
+            self._save(self._cache)
+            self._batch_dirty = 0
+
+    @contextmanager
+    def batch(self, flush_every: int = 50):
+        """Coalesce consecutive manifest writes into periodic atomic flushes."""
+        self._batch_depth += 1
+        if self._batch_depth == 1:
+            self._batch_flush_every = max(0, int(flush_every))
+        try:
+            yield self
+        finally:
+            self._batch_depth = max(0, self._batch_depth - 1)
+            if self._batch_depth == 0:
+                self.flush()
 
     def list_all(self) -> dict[str, dict[str, Any]]:
         return dict(self._load())

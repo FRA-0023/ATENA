@@ -81,7 +81,7 @@ class JournalService:
         candidates: list[dict[str, Any]] = []
 
         for dec in decisions:
-            post = getattr(dec, "raw_post", {})
+            post = getattr(dec, "raw_post", None) or {}
             state = post.get("decision_state") or post.get("stato_decisione") or "active"
             if state not in ("active", "attiva", "under-review", "sotto-review"):
                 continue

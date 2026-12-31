@@ -85,174 +85,231 @@ class VaultSyncService:
 
         logger.info("Starting vault sync in %s", self._vault_dir)
 
-        for file_path in self._vault_storage.iter_note_paths(exclude_hubs=True, exclude_categories=False):
-            rel_path = file_path.relative_to(self._vault_dir).as_posix()
-            files_on_disk.add(rel_path)
-            report.total_checked += 1
+        batch_fn = getattr(self._manifest, "batch", None)
+        batch_ctx = batch_fn() if callable(batch_fn) else contextlib.nullcontext()
+        with batch_ctx:
+            for file_path in self._vault_storage.iter_note_paths(exclude_hubs=True, exclude_categories=False):
+                rel_path = file_path.relative_to(self._vault_dir).as_posix()
+                files_on_disk.add(rel_path)
+                report.total_checked += 1
 
-            try:
-                stat = file_path.stat()
-            except OSError as exc:
-                logger.warning("Skipping inaccessible file %s: %s", rel_path, exc)
-                files_on_disk.discard(rel_path)
-                continue
-            entry = self._manifest.get_entry(rel_path)
-            if (
-                entry
-                and entry.get("mtime_ns") == stat.st_mtime_ns
-                and entry.get("file_size") == stat.st_size
-                and "categories" in entry
-            ):
+                try:
+                    stat = file_path.stat()
+                except OSError as exc:
+                    logger.warning("Skipping inaccessible file %s: %s", rel_path, exc)
+                    files_on_disk.discard(rel_path)
+                    continue
+                entry = self._manifest.get_entry(rel_path)
+                if (
+                    entry
+                    and entry.get("mtime_ns") == stat.st_mtime_ns
+                    and entry.get("file_size") == stat.st_size
+                    and "categories" in entry
+                ):
+                    if "Knowledge/Categories" not in rel_path:
+                        for cat in entry["categories"]:
+                            if cat and cat not in ("Categories", "Knowledge"):
+                                category_map.setdefault(cat, set()).add(file_path.stem)
+                    report.unchanged += 1
+                    continue
+
+                try:
+                    post, raw_text = self._vault_storage.read_post(file_path)
+                except Exception as exc:
+                    logger.error("Failed reading/parsing YAML in %s: %s", rel_path, exc)
+                    continue
+
+                raw_cats_val: Any = post.get("categories") or post.get("category") or post.get("cluster") or []
+                raw_cats: list[str] = [raw_cats_val] if isinstance(raw_cats_val, str) else list(raw_cats_val)
+
+                rel_parents = [
+                    p.name
+                    for p in file_path.parents
+                    if p != self._vault_dir and p.name not in ("Knowledge", "Knowledge Base")
+                ]
+
+                explicit_domain = str(post.get("domain") or "").strip() or None
+                domain_locked = bool(
+                    post.get("domain_locked") or str(post.get("proposal_state") or "").strip().lower() == "confermata"
+                )
+                facets = self._taxonomy.infer_facets(
+                    post.content,
+                    raw_cats,
+                    rel_parents,
+                    llm=self._llm,
+                    explicit_domain=explicit_domain,
+                    embedding_provider=self._embeddings,
+                    cluster_index=self._cluster_index,
+                    domain_locked=domain_locked,
+                )
+                if "Knowledge/Categories" in rel_path:
+                    hub_domain = self._taxonomy.normalize_categories([file_path.stem], [])[0]
+                    facets = replace(facets, domain=hub_domain, doc_type="hub", categories=["Categories"])
+                cat_pure = facets.categories
                 if "Knowledge/Categories" not in rel_path:
-                    for cat in entry["categories"]:
+                    for cat in cat_pure:
                         if cat and cat not in ("Categories", "Knowledge"):
                             category_map.setdefault(cat, set()).add(file_path.stem)
-                report.unchanged += 1
-                continue
 
-            try:
-                post, raw_text = self._vault_storage.read_post(file_path)
-            except Exception as exc:
-                logger.error("Failed reading/parsing YAML in %s: %s", rel_path, exc)
-                continue
-
-            raw_cats_val: Any = post.get("categories") or post.get("category") or post.get("cluster") or []
-            raw_cats: list[str] = [raw_cats_val] if isinstance(raw_cats_val, str) else list(raw_cats_val)
-
-            rel_parents = [
-                p.name
-                for p in file_path.parents
-                if p != self._vault_dir and p.name not in ("Knowledge", "Knowledge Base")
-            ]
-
-            explicit_domain = str(post.get("domain") or "").strip() or None
-            domain_locked = bool(
-                post.get("domain_locked") or str(post.get("proposal_state") or "").strip().lower() == "confermata"
-            )
-            facets = self._taxonomy.infer_facets(
-                post.content,
-                raw_cats,
-                rel_parents,
-                llm=self._llm,
-                explicit_domain=explicit_domain,
-                embedding_provider=self._embeddings,
-                cluster_index=self._cluster_index,
-                domain_locked=domain_locked,
-            )
-            if "Knowledge/Categories" in rel_path:
-                hub_domain = self._taxonomy.normalize_categories([file_path.stem], [])[0]
-                facets = replace(facets, domain=hub_domain, doc_type="hub", categories=["Categories"])
-            cat_pure = facets.categories
-            if "Knowledge/Categories" not in rel_path:
-                for cat in cat_pure:
-                    if cat and cat not in ("Categories", "Knowledge"):
-                        category_map.setdefault(cat, set()).add(file_path.stem)
-
-            cleaned_body_preview = self._strip_inline_hashtags(post.content, rel_path)
-            body_hash = self._manifest.compute_hash(cleaned_body_preview.strip())
-            content_hash = self._manifest.compute_hash(raw_text)
-            if entry and entry.get("content_hash") == content_hash:
-                mtime = datetime.fromtimestamp(stat.st_mtime).isoformat()
-                self._manifest.save_entry(
-                    rel_path,
-                    str(entry.get("ucm_id") or post.get("id") or ""),
-                    content_hash,
-                    mtime,
-                    status="indexed",
-                    file_size=stat.st_size,
-                    mtime_ns=stat.st_mtime_ns,
-                    categories=cat_pure,
-                    body_hash=body_hash,
-                )
-                report.unchanged += 1
-                continue
-
-            body_unchanged = bool(entry and entry.get("body_hash") == body_hash)
-
-            ucm_id = str(post.get("id") or f"ucm-vault-{uuid.uuid4().hex[:8]}")
-
-            projects_pure, courses_pure = self._taxonomy.extract_projects_and_courses(
-                rel_parents,
-                list(post.metadata.get("projects") or []),  # type: ignore[arg-type]
-                list(post.metadata.get("courses") or []),  # type: ignore[arg-type]
-            )
-
-            related_raw: Any = post.metadata.get("related") or []
-            if isinstance(related_raw, str):
-                related_raw = [related_raw]
-            related_pure = [
-                str(r).replace("[[", "").replace("]]", "").strip()
-                for r in related_raw
-                if str(r).strip()
-            ]
-
-            inline_structural = self._extract_inline_structural_tags(post.content)
-            raw_existing_tags: Any = post.metadata.get("tags")
-            system_tags = self._build_system_tags(
-                rel_path=rel_path,
-                rel_parents=rel_parents,
-                courses=courses_pure,
-                projects=projects_pure,
-                doc_type=facets.doc_type,
-                existing_tags=raw_existing_tags,
-                extra_tags=inline_structural,
-            )
-
-            timestamp_val = (
-                post.get("timestamp")
-                or datetime.fromtimestamp(file_path.stat().st_mtime).isoformat()
-            )
-            origin_val = post.get("origin") or post.get("provenienza") or "obsidian-vault"
-
-            new_metadata: dict = {
-                "domain": facets.domain,
-                "type": facets.doc_type,
-                "source": facets.source_channel,
-                "categories": [f"[[{c}]]" for c in cat_pure],
-            }
-            if projects_pure:
-                new_metadata["projects"] = [f"[[{p}]]" for p in projects_pure]
-            if courses_pure:
-                new_metadata["courses"] = [f"[[{c}]]" for c in courses_pure]
-            if related_pure:
-                new_metadata["related"] = [f"[[{r}]]" for r in related_pure]
-
-            for edge_key in ("extends", "contradicts", "implements", "prerequisite", "derived_from", "leads_to"):
-                if edge_key in post.metadata and post.metadata[edge_key]:
-                    new_metadata[edge_key] = post.metadata[edge_key]
-
-            if system_tags:
-                new_metadata["tags"] = system_tags
-
-            for state_key in (
-                "consolidation_state", "proposal_state", "relations", "proposed_clusters",
-                "stato_consolidamento", "stato_proposta", "relazioni", "cluster_proposti",
-            ):
-                if state_key in post.metadata:
-                    new_metadata[state_key] = post.metadata[state_key]
-
-            for k, v in post.metadata.items():
-                if k not in EXCLUDED_FRONTMATTER_KEYS:
-                    new_metadata[k] = v
-
-            new_metadata["origin"] = origin_val
-            new_metadata["id"] = ucm_id
-            new_metadata["timestamp"] = timestamp_val
-
-            post.metadata = new_metadata
-            post.content = cleaned_body_preview
-            updated_text = frontmatter.dumps(post, sort_keys=False)
-            if updated_text != raw_text:
-                try:
-                    file_path.write_text(updated_text, encoding="utf-8")
-                except Exception as exc:
-                    logger.error("Cannot write %s: %s", rel_path, exc)
-                    continue
-                raw_text = updated_text
+                cleaned_body_preview = self._strip_inline_hashtags(post.content, rel_path)
+                body_hash = self._manifest.compute_hash(cleaned_body_preview.strip())
                 content_hash = self._manifest.compute_hash(raw_text)
+                if entry and entry.get("content_hash") == content_hash:
+                    mtime = datetime.fromtimestamp(stat.st_mtime).isoformat()
+                    self._manifest.save_entry(
+                        rel_path,
+                        str(entry.get("ucm_id") or post.get("id") or ""),
+                        content_hash,
+                        mtime,
+                        status="indexed",
+                        file_size=stat.st_size,
+                        mtime_ns=stat.st_mtime_ns,
+                        categories=cat_pure,
+                        body_hash=body_hash,
+                    )
+                    report.unchanged += 1
+                    continue
 
-            # Skip ChromaDB re-embedding when only YAML frontmatter changed.
-            if body_unchanged:
+                body_unchanged = bool(entry and entry.get("body_hash") == body_hash)
+
+                ucm_id = str(post.get("id") or f"ucm-vault-{uuid.uuid4().hex[:8]}")
+
+                raw_projects: Any = post.metadata.get("projects") or []
+                raw_courses: Any = post.metadata.get("courses") or []
+                projects_input = [raw_projects] if isinstance(raw_projects, str) else [str(x) for x in raw_projects]
+                courses_input = [raw_courses] if isinstance(raw_courses, str) else [str(x) for x in raw_courses]
+                projects_pure, courses_pure = self._taxonomy.extract_projects_and_courses(
+                    rel_parents,
+                    projects_input,
+                    courses_input,
+                )
+
+                related_raw: Any = post.metadata.get("related") or []
+                if isinstance(related_raw, str):
+                    related_raw = [related_raw]
+                related_pure = [
+                    str(r).replace("[[", "").replace("]]", "").strip()
+                    for r in related_raw
+                    if str(r).strip()
+                ]
+
+                inline_structural = self._extract_inline_structural_tags(post.content)
+                raw_existing_tags: Any = post.metadata.get("tags")
+                system_tags = self._build_system_tags(
+                    rel_path=rel_path,
+                    rel_parents=rel_parents,
+                    courses=courses_pure,
+                    projects=projects_pure,
+                    doc_type=facets.doc_type,
+                    existing_tags=raw_existing_tags,
+                    extra_tags=inline_structural,
+                )
+
+                timestamp_val = (
+                    post.get("timestamp")
+                    or datetime.fromtimestamp(file_path.stat().st_mtime).isoformat()
+                )
+                origin_val = post.get("origin") or post.get("provenienza") or "obsidian-vault"
+
+                new_metadata: dict = {
+                    "domain": facets.domain,
+                    "type": facets.doc_type,
+                    "source": facets.source_channel,
+                    "categories": [f"[[{c}]]" for c in cat_pure],
+                }
+                if projects_pure:
+                    new_metadata["projects"] = [f"[[{p}]]" for p in projects_pure]
+                if courses_pure:
+                    new_metadata["courses"] = [f"[[{c}]]" for c in courses_pure]
+                if related_pure:
+                    new_metadata["related"] = [f"[[{r}]]" for r in related_pure]
+
+                for edge_key in ("extends", "contradicts", "implements", "prerequisite", "derived_from", "leads_to"):
+                    if edge_key in post.metadata and post.metadata[edge_key]:
+                        new_metadata[edge_key] = post.metadata[edge_key]
+
+                if system_tags:
+                    new_metadata["tags"] = system_tags
+
+                for state_key in (
+                    "consolidation_state", "proposal_state", "relations", "proposed_clusters",
+                    "stato_consolidamento", "stato_proposta", "relazioni", "cluster_proposti",
+                ):
+                    if state_key in post.metadata:
+                        new_metadata[state_key] = post.metadata[state_key]
+
+                for k, v in post.metadata.items():
+                    if k not in EXCLUDED_FRONTMATTER_KEYS:
+                        new_metadata[k] = v
+
+                new_metadata["origin"] = origin_val
+                new_metadata["id"] = ucm_id
+                new_metadata["timestamp"] = timestamp_val
+
+                post.metadata = new_metadata
+                post.content = cleaned_body_preview
+                updated_text = frontmatter.dumps(post, sort_keys=False)
+                if updated_text != raw_text:
+                    try:
+                        raw_text = self._vault_storage.write_post(file_path, post)
+                    except Exception as exc:
+                        logger.error("Cannot write %s: %s", rel_path, exc)
+                        continue
+                    content_hash = self._manifest.compute_hash(raw_text)
+
+                # Skip ChromaDB re-embedding when only YAML frontmatter changed.
+                if body_unchanged:
+                    final_stat = file_path.stat()
+                    mtime = datetime.fromtimestamp(final_stat.st_mtime).isoformat()
+                    self._manifest.save_entry(
+                        rel_path,
+                        ucm_id,
+                        content_hash,
+                        mtime,
+                        status="indexed",
+                        file_size=final_stat.st_size,
+                        mtime_ns=final_stat.st_mtime_ns,
+                        categories=cat_pure,
+                        body_hash=body_hash,
+                    )
+                    report.unchanged += 1
+                    continue
+
+                # Index Parent-Child chunks in ChromaDB so retrieval matches localized sections
+                clean_body = self._sanitize_for_embedding(post.content, file_path.stem, post.metadata)
+                chunks = self._chunker.split_note(
+                    ucm_id=ucm_id,
+                    title=file_path.stem,
+                    markdown_content=clean_body,
+                    metadata={"domain": facets.domain, "type": facets.doc_type},
+                )
+
+                logger.info("Indexing note (%d updated): %s (%d chunks)", report.updated + 1, rel_path, len(chunks))
+                try:
+                    # Truncate chunk text to 1500 chars (~350 tokens) to guarantee safety under Ollama context limits
+                    chunk_texts = [c.content[:1500] for c in chunks]
+                    if chunk_texts and callable(getattr(type(self._embeddings), "embed_batch", None)):
+                        chunk_embeddings = self._embeddings.embed_batch(chunk_texts)  # type: ignore[attr-defined]
+                    else:
+                        chunk_embeddings = [self._embeddings.embed(t) for t in chunk_texts]
+                    if hasattr(self._cluster_index, "remove_by_ucm"):
+                        self._cluster_index.remove_by_ucm(ucm_id)
+                    if chunks and hasattr(self._cluster_index, "register_chunks"):
+                        self._cluster_index.register_chunks(chunks, chunk_embeddings)
+                    elif chunk_embeddings:
+                        weight_val = float(str(post.get("cognitive_weight", post.get("peso_cognitivo", 1.0))))
+                        state_val = str(post.get("lifecycle_state", post.get("stato_vita", "attiva")))
+                        self._cluster_index.update(
+                            ucm_id,
+                            chunk_embeddings[0],
+                            cat_pure,
+                            cognitive_weight=weight_val,
+                            lifecycle_state=state_val,
+                        )
+                except Exception as exc:
+                    logger.error("Embedding error for %s: %s", file_path.stem, exc)
+                    continue
+
                 final_stat = file_path.stat()
                 mtime = datetime.fromtimestamp(final_stat.st_mtime).isoformat()
                 self._manifest.save_entry(
@@ -266,76 +323,25 @@ class VaultSyncService:
                     categories=cat_pure,
                     body_hash=body_hash,
                 )
-                report.unchanged += 1
-                continue
+                report.updated += 1
+                report.updated_paths.append(rel_path)
+                report.body_changed_paths.append(rel_path)
+                cats_md = ", ".join(f"`{c}`" for c in cat_pure)
+                log_entries.append(f"- Processed `{file_path.stem}` -> Domain: `{facets.domain}`, Categories: {cats_md}")
 
-            # Index Parent-Child chunks in ChromaDB so retrieval matches localized sections
-            clean_body = self._sanitize_for_embedding(post.content, file_path.stem, post.metadata)
-            chunks = self._chunker.split_note(
-                ucm_id=ucm_id,
-                title=file_path.stem,
-                markdown_content=clean_body,
-                metadata={"domain": facets.domain, "type": facets.doc_type},
-            )
-
-            logger.info("Indexing note (%d updated): %s (%d chunks)", report.updated + 1, rel_path, len(chunks))
-            try:
-                # Truncate chunk text to 1500 chars (~350 tokens) to guarantee safety under Ollama context limits
-                chunk_texts = [c.content[:1500] for c in chunks]
-                if chunk_texts and callable(getattr(type(self._embeddings), "embed_batch", None)):
-                    chunk_embeddings = self._embeddings.embed_batch(chunk_texts)  # type: ignore[attr-defined]
-                else:
-                    chunk_embeddings = [self._embeddings.embed(t) for t in chunk_texts]
-                if hasattr(self._cluster_index, "remove_by_ucm"):
-                    self._cluster_index.remove_by_ucm(ucm_id)
-                if chunks and hasattr(self._cluster_index, "register_chunks"):
-                    self._cluster_index.register_chunks(chunks, chunk_embeddings)
-                elif chunk_embeddings:
-                    weight_val = float(str(post.get("cognitive_weight", post.get("peso_cognitivo", 1.0))))
-                    state_val = str(post.get("lifecycle_state", post.get("stato_vita", "attiva")))
-                    self._cluster_index.update(
-                        ucm_id,
-                        chunk_embeddings[0],
-                        cat_pure,
-                        cognitive_weight=weight_val,
-                        lifecycle_state=state_val,
-                    )
-            except Exception as exc:
-                logger.error("Embedding error for %s: %s", file_path.stem, exc)
-                continue
-
-            final_stat = file_path.stat()
-            mtime = datetime.fromtimestamp(final_stat.st_mtime).isoformat()
-            self._manifest.save_entry(
-                rel_path,
-                ucm_id,
-                content_hash,
-                mtime,
-                status="indexed",
-                file_size=final_stat.st_size,
-                mtime_ns=final_stat.st_mtime_ns,
-                categories=cat_pure,
-                body_hash=body_hash,
-            )
-            report.updated += 1
-            report.updated_paths.append(rel_path)
-            report.body_changed_paths.append(rel_path)
-            cats_md = ", ".join(f"`{c}`" for c in cat_pure)
-            log_entries.append(f"- Processed `{file_path.stem}` -> Domain: `{facets.domain}`, Categories: {cats_md}")
-
-        # Prune deleted files from vector index and manifest
-        all_manifest = self._manifest.list_all()
-        for rel_path, info in list(all_manifest.items()):
-            if rel_path not in files_on_disk:
-                ucm_id_val = str(info.get("ucm_id") or "")
-                if ucm_id_val:
-                    if hasattr(self._cluster_index, "remove_by_ucm"):
-                        self._cluster_index.remove_by_ucm(ucm_id_val)
-                    else:
-                        self._cluster_index.remove(ucm_id_val)
-                self._manifest.remove_entry(rel_path)
-                report.removed += 1
-                logger.info("Removed deleted note from index: %s", rel_path)
+            # Prune deleted files from vector index and manifest
+            all_manifest = self._manifest.list_all()
+            for rel_path, info in list(all_manifest.items()):
+                if rel_path not in files_on_disk:
+                    ucm_id_val = str(info.get("ucm_id") or "")
+                    if ucm_id_val:
+                        if hasattr(self._cluster_index, "remove_by_ucm"):
+                            self._cluster_index.remove_by_ucm(ucm_id_val)
+                        else:
+                            self._cluster_index.remove(ucm_id_val)
+                    self._manifest.remove_entry(rel_path)
+                    report.removed += 1
+                    logger.info("Removed deleted note from index: %s", rel_path)
 
         hubs_missing = not (self._vault_dir / "Home.md").exists() or not (self._vault_dir / "000_Hub_Semantico.md").exists()
         if report.updated > 0 or report.removed > 0 or hubs_missing:

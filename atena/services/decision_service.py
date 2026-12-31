@@ -40,7 +40,7 @@ class DecisionService:
         today = date.today()
 
         for dec in decisions:
-            post = getattr(dec, "raw_post", {})
+            post = getattr(dec, "raw_post", None) or {}
             state = post.get("decision_state") or post.get("stato_decisione") or "attiva"
             review_date_raw = post.get("review_date") or post.get("data_review")
             title = self._extract_title(dec.content, dec.id)
@@ -193,10 +193,28 @@ class DecisionService:
 
         target_file: Path | None = None
         safe_slug = title_or_id.replace(" ", "_").replace("/", "-")
-        for f in decisions_dir.glob("*.md"):
-            if f.stem.lower() == safe_slug.lower() or title_or_id.lower() in f.stem.lower():
+        decision_files = sorted(decisions_dir.glob("*.md"), key=lambda p: p.name.lower())
+
+        for f in decision_files:
+            if f.stem.lower() == safe_slug.lower() or f.stem.lower() == title_or_id.lower():
                 target_file = f
                 break
+
+        if target_file is None:
+            for f in decision_files:
+                try:
+                    candidate_post, _ = self._storage.read_post(f)
+                    if str(candidate_post.get("id") or "").lower() == title_or_id.lower():
+                        target_file = f
+                        break
+                except Exception:
+                    continue
+
+        if target_file is None:
+            for f in decision_files:
+                if title_or_id.lower() in f.stem.lower():
+                    target_file = f
+                    break
 
         if not target_file or not target_file.exists():
             return {"success": False, "error": f"Decision '{title_or_id}' not found in Knowledge/Decisions/"}

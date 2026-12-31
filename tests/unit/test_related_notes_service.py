@@ -401,3 +401,54 @@ def test_related_notes_opens_llm_circuit_breaker_after_consecutive_failures(tmp_
     assert counts["errors"] == 0
     assert llm.generate.call_count == 2
     assert "[[Intra1]]" in (vault_dir / "C.md").read_text(encoding="utf-8")
+
+
+def test_related_notes_skips_vector_and_llm_work_when_related_locked(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    vault_dir = tmp_path / "vault"
+    vault_dir.mkdir()
+    (vault_dir / "Locked.md").write_text(
+        "---\nid: ucm-locked\ndomain: AI\nrelated_locked: true\nrelated: ['[[Manual]]']\n---\nBody",
+        encoding="utf-8",
+    )
+
+    cluster_index = MagicMock()
+    embeddings = MagicMock()
+    llm = MagicMock()
+    manifest = JsonStateManifest(str(tmp_path / "manifest.json"))
+
+    svc = RelatedNotesService(
+        vault_dir=vault_dir,
+        cluster_index=cluster_index,
+        embeddings=embeddings,
+        manifest=manifest,
+        llm_provider=llm,
+    )
+    counts = svc.recalculate_all()
+
+    assert counts == {"updated": 0, "skipped": 1, "errors": 0}
+    cluster_index.get_embedding.assert_not_called()
+    cluster_index.find_similar_notes.assert_not_called()
+    embeddings.embed.assert_not_called()
+    llm.generate.assert_not_called()
+
+
+def test_find_changed_note_paths_excludes_hidden_and_system_files(tmp_path: Path) -> None:
+    from recalculate_related import _find_changed_note_paths
+
+    vault_dir = tmp_path / "vault"
+    (vault_dir / ".obsidian").mkdir(parents=True)
+    (vault_dir / "Knowledge" / "Categories").mkdir(parents=True)
+    (vault_dir / "Knowledge" / "Vault_Health_Report.md").write_text("# Report\n", encoding="utf-8")
+    (vault_dir / "Knowledge" / "log.md").write_text("# Log\n", encoding="utf-8")
+    (vault_dir / "Home.md").write_text("# Home\n", encoding="utf-8")
+    (vault_dir / ".obsidian" / "workspace.md").write_text("# WS\n", encoding="utf-8")
+    (vault_dir / "Knowledge" / "Categories" / "AI.md").write_text("# AI\n", encoding="utf-8")
+    (vault_dir / "Knowledge" / "Real_Note.md").write_text("---\nid: ucm-1\n---\n# Real\n", encoding="utf-8")
+
+    manifest = JsonStateManifest(str(tmp_path / "manifest.json"))
+    changed = _find_changed_note_paths(vault_dir, manifest)
+
+    assert changed == ["Knowledge/Real_Note.md"]
+
