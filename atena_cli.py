@@ -133,11 +133,92 @@ def cmd_search(query: str, top_k: int = 5, as_json: bool = False, hybrid: bool =
             print(f"  Excerpt: {res['preview']}\n")
 
 
+def _run_post_save_hooks(
+    ucm_id: str | None,
+    config: dict[str, Any],
+    vault_dir: str,
+    embeddings: OllamaEmbeddingProvider,
+    cluster_index: ChromaClusterIndex,
+    vault_storage: ObsidianVaultStorage,
+) -> dict[str, Any]:
+    """
+    Automatic post-save pipeline for newly created notes:
+    1. Incremental vault sync (SHA-256 skip on unchanged notes) to index the new chunks.
+    2. Single-note typed relation inference (`infer_for_ucm`), skipping full-vault scans.
+    3. Structural & semantic lint audit (read-only summary).
+    Intentionally excludes `recalculate_related.py` because `save` computes related links inline.
+    """
+    hooks: dict[str, Any] = {
+        "sync_updated": 0,
+        "relations_added": 0,
+        "lint_dangling": 0,
+        "lint_orphans": 0,
+        "warnings": [],
+    }
+    manifest_path = str(Path(config["chroma_dir"]).parent / "manifest.json")
+
+    with OllamaManager():
+        try:
+            from atena.services.sync_service import VaultSyncService
+
+            sync_svc = VaultSyncService(
+                vault_dir=vault_dir,
+                manifest=JsonStateManifest(manifest_path),
+                embeddings=embeddings,
+                cluster_index=cluster_index,
+                vault_storage=vault_storage,
+            )
+            sync_report = sync_svc.sync_vault()
+            hooks["sync_updated"] = sync_report.updated
+        except Exception as exc:
+            hooks["warnings"].append(f"sync_skipped: {exc}")
+
+        if ucm_id:
+            try:
+                from atena.adapters.gemini_llm import GeminiLLMAdapter
+                from atena.adapters.ollama_llm import OllamaLLMAdapter
+                from atena.services.relation_inference_service import RelationInferenceService
+
+                llm_provider: Any = None
+                if os.getenv("GEMINI_API_KEY"):
+                    gemini = GeminiLLMAdapter(model_name="gemini-2.5-flash-lite", min_interval_seconds=1.5)
+                    if gemini.client is not None:
+                        llm_provider = gemini
+                if llm_provider is None:
+                    llm_provider = OllamaLLMAdapter(
+                        model_name="qwen3:8b",
+                        timeout=60.0,
+                        format_json=True,
+                        think=False,
+                        options={"num_ctx": 2048, "num_predict": 120},
+                    )
+                rel_svc = RelationInferenceService(
+                    vault_storage=vault_storage,
+                    cluster_index=cluster_index,
+                    embedding_provider=embeddings,
+                    llm_provider=llm_provider,
+                )
+                hooks["relations_added"] = rel_svc.infer_for_ucm(str(ucm_id))
+            except Exception as exc:
+                hooks["warnings"].append(f"infer_relations_skipped: {exc}")
+
+    try:
+        linter = LinterService(vault_dir=vault_dir)
+        report = linter.run_audit(min_dangling_citations=3)
+        hooks["lint_dangling"] = len(report.dangling_links)
+        hooks["lint_orphans"] = len(report.orphan_notes)
+    except Exception as exc:
+        hooks["warnings"].append(f"lint_skipped: {exc}")
+
+    return hooks
+
+
 def cmd_save(
     title: str,
     content: str,
     categories: list[str] | None = None,
     related: list[str] | None = None,
+    run_post_hooks: bool = True,
     as_json: bool = False,
 ) -> None:
     _config, _vault_dir, _emb, _idx, vault_storage = get_components()
@@ -186,17 +267,33 @@ def cmd_save(
 
     vault_storage.save_ucm(ucm)
     filename = ucm.suggest_filename()
-    res = {
+    res: dict[str, Any] = {
         "success": True,
         "filename": filename,
         "ucm_id": ucm_id,
         "path": f"Knowledge/{cats[0]}/{filename}.md",
     }
+    if run_post_hooks:
+        res["post_hooks"] = _run_post_save_hooks(
+            ucm_id=ucm_id,
+            config=_config,
+            vault_dir=_vault_dir,
+            embeddings=_emb,
+            cluster_index=_idx,
+            vault_storage=vault_storage,
+        )
 
     if as_json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
         print(f"Note saved in Obsidian as: [[{filename}]]")
+        if "post_hooks" in res:
+            ph = res["post_hooks"]
+            print(
+                f"Post-hooks: sync_updated={ph['sync_updated']}, "
+                f"relations_added={ph['relations_added']}, "
+                f"lint_dangling={ph['lint_dangling']}, lint_orphans={ph['lint_orphans']}"
+            )
 
 
 def cmd_decide(
@@ -212,6 +309,7 @@ def cmd_decide(
     action_status: str = "pending",
     derived_from: list[str] | None = None,
     projects: list[str] | None = None,
+    run_post_hooks: bool = True,
     as_json: bool = False,
 ) -> None:
     _config, vault_dir, _emb, _idx, storage = get_components()
@@ -230,10 +328,33 @@ def cmd_decide(
         derived_from=derived_from,
         projects=projects,
     )
+    if run_post_hooks and res.get("success"):
+        ucm_id = res.get("ucm_id")
+        if not ucm_id and res.get("path"):
+            try:
+                post, _ = storage.read_post(Path(vault_dir) / res["path"])
+                ucm_id = post.get("id")
+            except Exception:
+                ucm_id = None
+        res["post_hooks"] = _run_post_save_hooks(
+            ucm_id=str(ucm_id) if ucm_id else None,
+            config=_config,
+            vault_dir=vault_dir,
+            embeddings=_emb,
+            cluster_index=_idx,
+            vault_storage=storage,
+        )
     if as_json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
         print(f"Decision recorded in Decision Ledger: [[{res['filename']}]] (Review: {res['review_date']})")
+        if "post_hooks" in res:
+            ph = res["post_hooks"]
+            print(
+                f"Post-hooks: sync_updated={ph['sync_updated']}, "
+                f"relations_added={ph['relations_added']}, "
+                f"lint_dangling={ph['lint_dangling']}, lint_orphans={ph['lint_orphans']}"
+            )
 
 
 def cmd_post_mortem(
@@ -384,6 +505,7 @@ def main() -> None:
     p_save.add_argument("content", type=str, help="Markdown body")
     p_save.add_argument("--cat", type=str, nargs="+", default=["General Knowledge"], help="Domain/categories")
     p_save.add_argument("--related", type=str, nargs="+", default=[], help="Related note titles or IDs")
+    p_save.add_argument("--no-post-hooks", action="store_true", help="Skip automatic sync, relation inference, and lint audit")
     p_save.add_argument("--json", action="store_true", help="JSON output")
 
     p_decide = subparsers.add_parser("decide", help="Record a decision in the Decision Ledger")
@@ -405,6 +527,7 @@ def main() -> None:
     )
     p_decide.add_argument("--sources", type=str, nargs="+", default=None, help="Source note titles consulted (derived_from)")
     p_decide.add_argument("--project", type=str, nargs="+", default=None, help="Associated project note titles")
+    p_decide.add_argument("--no-post-hooks", action="store_true", help="Skip automatic sync, relation inference, and lint audit")
     p_decide.add_argument("--json", action="store_true", help="JSON output")
 
     p_pm = subparsers.add_parser("post-mortem", help="Record an empirical post-mortem for a decision")
@@ -459,7 +582,14 @@ def main() -> None:
     if args.command == "search":
         cmd_search(args.query, top_k=args.top_k, as_json=args.json, hybrid=not args.no_hybrid)
     elif args.command == "save":
-        cmd_save(args.title, args.content, categories=args.cat, related=args.related, as_json=args.json)
+        cmd_save(
+            args.title,
+            args.content,
+            categories=args.cat,
+            related=args.related,
+            run_post_hooks=not args.no_post_hooks,
+            as_json=args.json,
+        )
     elif args.command == "decide":
         cmd_decide(
             title=args.title,
@@ -474,6 +604,7 @@ def main() -> None:
             action_status=args.action_status,
             derived_from=args.sources,
             projects=args.project,
+            run_post_hooks=not args.no_post_hooks,
             as_json=args.json,
         )
     elif args.command == "post-mortem":

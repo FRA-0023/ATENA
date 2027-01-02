@@ -77,6 +77,106 @@ class RelationInferenceService:
                 raise
             return {}
 
+    def infer_for_ucm(self, ucm_id: str) -> int:
+        """Infer typed directional edges for a single note by UCM ID. Returns count of added edges."""
+        ucm = self.vault_storage.load_ucm(str(ucm_id))
+        get_emb = getattr(self.cluster_index, "get_embedding", None)
+        emb = (get_emb(ucm.id) if callable(get_emb) else None) or self.embedding_provider.embed(
+            ucm.content[:2000]
+        )
+        raw_candidates = self.cluster_index.find_similar_notes(emb, top_k=5)
+        candidates = [(t_id, score) for t_id, score in raw_candidates if score >= 0.62][:3]
+
+        existing_links = set(
+            ucm.extends + ucm.contradicts + ucm.implements + ucm.prerequisite + ucm.derived_from + ucm.leads_to
+        )
+
+        pending_targets: list[tuple[str, str]] = []
+        for target_id, _score in candidates:
+            if target_id == ucm.id:
+                continue
+            try:
+                target_ucm = self.vault_storage.load_ucm(target_id)
+                find_path = getattr(self.vault_storage, "_find_path_by_id", None)
+                target_name = find_path(target_id).stem if callable(find_path) else target_ucm.suggest_filename()
+                if any(target_name in link for link in existing_links):
+                    continue
+                pending_targets.append((target_name, target_ucm.content[:800]))
+            except Exception:
+                continue
+
+        relations_added = 0
+        updated = False
+        if len(pending_targets) == 1:
+            target_name, target_body = pending_targets[0]
+            prompt = (
+                "Determine the directional semantic relation from Note A to Note B.\n"
+                f"{EDGE_DEFINITIONS_BLOCK}\n\n"
+                "If returning 'contradicts', provide 'reason' quoting the two incompatible claims.\n"
+                'Return ONLY JSON: {"relation": "<type_or_none>", "reason": "<short_reason_if_contradicts>"}.\n\n'
+                f"Note A ({ucm.suggest_filename()}):\n{ucm.content[:1000]}\n\n"
+                f"Note B ({target_name}):\n{target_body}"
+            )
+            result = self._call_llm_json(prompt)
+            raw_edge = str(
+                result.get("relation")
+                or (result.get("relations", {}).get("1") if isinstance(result.get("relations"), dict) else None)
+                or result.get("1", "none")
+            )
+            raw_reason = str(
+                result.get("reason")
+                or (result.get("reasons", {}).get("1") if isinstance(result.get("reasons"), dict) else "")
+                or ""
+            )
+            edge_type = validate_edge_decision(raw_edge, raw_reason)
+            if edge_type in VALID_EDGE_TYPES:
+                getattr(ucm, edge_type).append(target_name)
+                existing_links.add(target_name)
+                relations_added += 1
+                updated = True
+        elif len(pending_targets) > 1:
+            cand_blocks = "\n\n".join(
+                f"[{idx}] {t_name}:\n{t_body}" for idx, (t_name, t_body) in enumerate(pending_targets, start=1)
+            )
+            prompt = (
+                "Determine the directional semantic relation from Note A to each numbered candidate note.\n"
+                f"{EDGE_DEFINITIONS_BLOCK}\n\n"
+                "For any entry marked 'contradicts', include its justification in 'reasons' naming the two incompatible claims.\n"
+                'Return ONLY JSON: {"relations": {"1": "<type_or_none>", "2": "<type_or_none>"}, "reasons": {"1": "<only_if_contradicts>"}}.\n\n'
+                f"Note A ({ucm.suggest_filename()}):\n{ucm.content[:1000]}\n\n"
+                f"Candidates:\n{cand_blocks}"
+            )
+            result = self._call_llm_json(prompt)
+            rels_map = result.get("relations")
+            raw_reasons = result.get("reasons")
+            reasons_map: dict[object, object] = raw_reasons if isinstance(raw_reasons, dict) else {}
+            if not isinstance(rels_map, dict) and any(str(i) in result for i in range(1, len(pending_targets) + 1)):
+                rels_map = result
+            if isinstance(rels_map, dict):
+                for idx, (target_name, _t_body) in enumerate(pending_targets, start=1):
+                    raw_edge = str(rels_map.get(str(idx), "none"))
+                    raw_reason = str(reasons_map.get(str(idx), ""))
+                    edge_type = validate_edge_decision(raw_edge, raw_reason)
+                    if edge_type in VALID_EDGE_TYPES:
+                        getattr(ucm, edge_type).append(target_name)
+                        existing_links.add(target_name)
+                        relations_added += 1
+                        updated = True
+            elif "relation" in result:
+                raw_edge = str(result.get("relation", "none"))
+                raw_reason = str(result.get("reason", ""))
+                edge_type = validate_edge_decision(raw_edge, raw_reason)
+                if edge_type in VALID_EDGE_TYPES:
+                    target_name = pending_targets[0][0]
+                    getattr(ucm, edge_type).append(target_name)
+                    existing_links.add(target_name)
+                    relations_added += 1
+                    updated = True
+
+        if updated:
+            self.vault_storage.update_ucm(ucm)
+        return relations_added
+
     def infer_vault_relations(self, directory_filter: str = "", start_index: int = 1) -> dict[str, int]:
         """Scan notes, locate vector candidates, and classify directional edge types."""
         note_paths = [
@@ -97,103 +197,8 @@ class RelationInferenceService:
                 if not ucm_id:
                     continue
 
-                ucm = self.vault_storage.load_ucm(str(ucm_id))
                 notes_analyzed += 1
-
-                get_emb = getattr(self.cluster_index, "get_embedding", None)
-                emb = (get_emb(ucm.id) if callable(get_emb) else None) or self.embedding_provider.embed(
-                    ucm.content[:2000]
-                )
-                raw_candidates = self.cluster_index.find_similar_notes(emb, top_k=5)
-                candidates = [(t_id, score) for t_id, score in raw_candidates if score >= 0.62][:3]
-
-                existing_links = set(
-                    ucm.extends + ucm.contradicts + ucm.implements + ucm.prerequisite + ucm.derived_from + ucm.leads_to
-                )
-
-                pending_targets: list[tuple[str, str]] = []
-                for target_id, _score in candidates:
-                    if target_id == ucm.id:
-                        continue
-                    try:
-                        target_ucm = self.vault_storage.load_ucm(target_id)
-                        find_path = getattr(self.vault_storage, "_find_path_by_id", None)
-                        target_name = find_path(target_id).stem if callable(find_path) else target_ucm.suggest_filename()
-                        if any(target_name in link for link in existing_links):
-                            continue
-                        pending_targets.append((target_name, target_ucm.content[:800]))
-                    except Exception:
-                        continue
-
-                updated = False
-                if len(pending_targets) == 1:
-                    target_name, target_body = pending_targets[0]
-                    prompt = (
-                        "Determine the directional semantic relation from Note A to Note B.\n"
-                        f"{EDGE_DEFINITIONS_BLOCK}\n\n"
-                        "If returning 'contradicts', provide 'reason' quoting the two incompatible claims.\n"
-                        'Return ONLY JSON: {"relation": "<type_or_none>", "reason": "<short_reason_if_contradicts>"}.\n\n'
-                        f"Note A ({ucm.suggest_filename()}):\n{ucm.content[:1000]}\n\n"
-                        f"Note B ({target_name}):\n{target_body}"
-                    )
-                    result = self._call_llm_json(prompt)
-                    raw_edge = str(
-                        result.get("relation")
-                        or (result.get("relations", {}).get("1") if isinstance(result.get("relations"), dict) else None)
-                        or result.get("1", "none")
-                    )
-                    raw_reason = str(
-                        result.get("reason")
-                        or (result.get("reasons", {}).get("1") if isinstance(result.get("reasons"), dict) else "")
-                        or ""
-                    )
-                    edge_type = validate_edge_decision(raw_edge, raw_reason)
-                    if edge_type in VALID_EDGE_TYPES:
-                        getattr(ucm, edge_type).append(target_name)
-                        existing_links.add(target_name)
-                        relations_added += 1
-                        updated = True
-                elif len(pending_targets) > 1:
-                    cand_blocks = "\n\n".join(
-                        f"[{idx}] {t_name}:\n{t_body}" for idx, (t_name, t_body) in enumerate(pending_targets, start=1)
-                    )
-                    prompt = (
-                        "Determine the directional semantic relation from Note A to each numbered candidate note.\n"
-                        f"{EDGE_DEFINITIONS_BLOCK}\n\n"
-                        "For any entry marked 'contradicts', include its justification in 'reasons' naming the two incompatible claims.\n"
-                        'Return ONLY JSON: {"relations": {"1": "<type_or_none>", "2": "<type_or_none>"}, "reasons": {"1": "<only_if_contradicts>"}}.\n\n'
-                        f"Note A ({ucm.suggest_filename()}):\n{ucm.content[:1000]}\n\n"
-                        f"Candidates:\n{cand_blocks}"
-                    )
-                    result = self._call_llm_json(prompt)
-                    rels_map = result.get("relations")
-                    raw_reasons = result.get("reasons")
-                    reasons_map: dict[object, object] = raw_reasons if isinstance(raw_reasons, dict) else {}
-                    if not isinstance(rels_map, dict) and any(str(i) in result for i in range(1, len(pending_targets) + 1)):
-                        rels_map = result
-                    if isinstance(rels_map, dict):
-                        for idx, (target_name, _t_body) in enumerate(pending_targets, start=1):
-                            raw_edge = str(rels_map.get(str(idx), "none"))
-                            raw_reason = str(reasons_map.get(str(idx), ""))
-                            edge_type = validate_edge_decision(raw_edge, raw_reason)
-                            if edge_type in VALID_EDGE_TYPES:
-                                getattr(ucm, edge_type).append(target_name)
-                                existing_links.add(target_name)
-                                relations_added += 1
-                                updated = True
-                    elif "relation" in result:
-                        raw_edge = str(result.get("relation", "none"))
-                        raw_reason = str(result.get("reason", ""))
-                        edge_type = validate_edge_decision(raw_edge, raw_reason)
-                        if edge_type in VALID_EDGE_TYPES:
-                            target_name = pending_targets[0][0]
-                            getattr(ucm, edge_type).append(target_name)
-                            existing_links.add(target_name)
-                            relations_added += 1
-                            updated = True
-
-                if updated:
-                    self.vault_storage.update_ucm(ucm)
+                relations_added += self.infer_for_ucm(str(ucm_id))
 
             except Exception as exc:
                 logger.warning("Failed relation inference on '%s': %s", p.name, exc)
