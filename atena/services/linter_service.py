@@ -129,6 +129,7 @@ class LintReport:
     decision_issues: list[DecisionIssue] = field(default_factory=list)
     freshness_issues: list[FreshnessIssue] = field(default_factory=list)
     freshness_candidates: list[FreshnessCandidate] = field(default_factory=list)
+    missing_volatility_notes: list[str] = field(default_factory=list)
     duplicate_folders: list[DuplicateFolderIssue] = field(default_factory=list)
     orphan_notes: list[str] = field(default_factory=list)
     orphan_note_paths: list[Path] = field(default_factory=list)
@@ -195,6 +196,18 @@ class LintReport:
                 sigs = ", ".join(fc.signals[:3])
                 lines.append(f"- **`{fc.file_name}`** (`{fc.path}`): detects `{sigs}`")
 
+        if self.missing_volatility_notes:
+            lines.extend(
+                [
+                    "",
+                    f"### Untagged Volatility Notes ({len(self.missing_volatility_notes)})",
+                ]
+            )
+            for rel_note in self.missing_volatility_notes[:15]:
+                lines.append(f"- `{rel_note}`")
+            if len(self.missing_volatility_notes) > 15:
+                lines.append(f"- *...and {len(self.missing_volatility_notes) - 15} more.*")
+
         lines.extend(
             [
                 "",
@@ -240,6 +253,7 @@ class LinterService:
 
         existing_stems: set[str] = set()
         existing_rel_paths: dict[str, str] = {}
+        stem_domains: dict[str, str] = {}
         notes_data: list[tuple[Path, str, frontmatter.Post]] = []
 
         for p in self._vault_storage.iter_note_paths(exclude_hubs=False, exclude_categories=False):
@@ -250,8 +264,13 @@ class LinterService:
             try:
                 post, _ = self._vault_storage.read_post(p)
                 notes_data.append((p, p.stem, post))
+                dom = str(post.get("domain") or "").strip()
+                if dom in CONTROLLED_DOMAINS:
+                    stem_domains[stem_low] = dom
             except Exception:
                 continue
+
+        self._last_stem_domains = stem_domains
 
         report.total_notes_scanned = len(notes_data)
 
@@ -347,15 +366,17 @@ class LinterService:
                         review_date=rev_iso,
                     )
                 )
-            elif not post.get("volatility") and any(
-                rel_path.startswith(f"Knowledge/{f}/")
-                for f in ("Agents", "Business & Strategy", "Career", "Projects", "Decisions")
-            ):
-                hits = sorted({m.group(1).lower() for m in _VOLATILE_SOURCE_RE.finditer(post.content)})
-                if hits:
-                    report.freshness_candidates.append(
-                        FreshnessCandidate(file_name=stem, path=rel_path, signals=hits)
-                    )
+            elif not post.get("volatility") and rel_path.startswith("Knowledge/"):
+                report.missing_volatility_notes.append(rel_path)
+                if any(
+                    rel_path.startswith(f"Knowledge/{f}/")
+                    for f in ("Agents", "Business & Strategy", "Career", "Projects", "Decisions")
+                ):
+                    hits = sorted({m.group(1).lower() for m in _VOLATILE_SOURCE_RE.finditer(post.content)})
+                    if hits:
+                        report.freshness_candidates.append(
+                            FreshnessCandidate(file_name=stem, path=rel_path, signals=hits)
+                        )
 
         for target, refs in dangling_map.items():
             if len(refs) >= min_dangling_citations:
@@ -375,7 +396,8 @@ class LinterService:
                 continue
             if outbound_counts.get(low, 0) == 0 and inbound_counts.get(low, 0) == 0:
                 report.orphan_notes.append(stem)
-                report.orphan_note_paths.append(path)
+                if not _post.get("related_locked"):
+                    report.orphan_note_paths.append(path)
 
         knowledge_dir = self._vault_dir / "Knowledge"
         if knowledge_dir.is_dir():
@@ -409,9 +431,23 @@ class LinterService:
 
             if not dry_run:
                 topics_dir.mkdir(parents=True, exist_ok=True)
+                stem_domains = getattr(self, "_last_stem_domains", {})
+                dom_counts: dict[str, int] = {}
+                for ref in stub.referenced_in:
+                    ref_dom = stem_domains.get(ref.lower())
+                    if ref_dom:
+                        dom_counts[ref_dom] = dom_counts.get(ref_dom, 0) + 1
+                parent_domain = (
+                    max(dom_counts.items(), key=lambda kv: kv[1])[0]
+                    if dom_counts
+                    else "General Knowledge"
+                )
                 lines = [
                     "---",
+                    f"domain: {parent_domain}",
                     "type: topic_hub",
+                    "categories:",
+                    f"  - '[[{parent_domain}]]'",
                     "auto_generated: true",
                     f"created: '{today_iso}'",
                     "tags:",

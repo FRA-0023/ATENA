@@ -7,10 +7,11 @@ chunk embeddings in ChromaDB, normalizes facet metadata, and regenerates Obsidia
 from __future__ import annotations
 
 import contextlib
+import json
 import re
 import uuid
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -87,6 +88,8 @@ class VaultSyncService:
 
         for file_path in self._vault_storage.iter_note_paths(exclude_hubs=True, exclude_categories=False):
             rel_path = file_path.relative_to(self._vault_dir).as_posix()
+            if "Knowledge/Topics" in rel_path:
+                continue
             files_on_disk.add(rel_path)
             report.total_checked += 1
 
@@ -234,6 +237,19 @@ class VaultSyncService:
             for k, v in post.metadata.items():
                 if k not in EXCLUDED_FRONTMATTER_KEYS:
                     new_metadata[k] = v
+
+            if (
+                rel_path.startswith("Knowledge/")
+                and "Knowledge/Categories" not in rel_path
+                and not new_metadata.get("volatility")
+            ):
+                vol_fields = self._classify_volatility(
+                    title=file_path.stem,
+                    rel_path=rel_path,
+                    domain=facets.domain,
+                    body=cleaned_body_preview,
+                )
+                new_metadata.update(vol_fields)
 
             new_metadata["origin"] = origin_val
             new_metadata["id"] = ucm_id
@@ -448,6 +464,92 @@ class VaultSyncService:
     STRUCTURAL_INLINE_TAGS: frozenset[str] = frozenset(
         {"project", "course", "webclip", "decision", "journal", "reflection", "ai-synthesis"}
     )
+
+    _VOLATILE_URL_RE = re.compile(
+        r"https?://(?:www\.)?(?:vercel|stripe|openai|anthropic|ai\.google\.dev|deepseek|"
+        r"cloudflare|oracle|supabase|neon|sentry|posthog|agenziaentrate|inps|eur-lex|"
+        r"github\.com/features/copilot|cursor\.com/pricing|mistral\.ai)",
+        re.IGNORECASE,
+    )
+    _HIGH_SIGNAL_RE = re.compile(
+        r"(?:\b(?:pricing|prezzi|tariffe|canone|abbonamento|quota|tier|token|benchmark|changelog|release notes)\b"
+        r"|(?:€|\$|USD|EUR)\s*\d+(?:[.,]\d+)?)",
+        re.IGNORECASE,
+    )
+    _MEDIUM_SIGNAL_RE = re.compile(
+        r"\b(?:api|sdk|llm|agent|mcp|docker|kubernetes|fastapi|pydantic|polars|react|nextjs|"
+        r"normativa|legge|decreto|regolamento|gdpr|ai\s+act|csrd|forfettario|inps|fiscale|"
+        r"algoritmo\s+linkedin|substack|seo|ads|etf|btc|crypto|tassi|fed|bce|202[5-9]|v\d+\.\d+)\b",
+        re.IGNORECASE,
+    )
+    _HIGH_DECAY_FOLDERS = (
+        "Knowledge/Agents/",
+        "Knowledge/Career/",
+        "Knowledge/Personal Branding/",
+        "Knowledge/Crypto/",
+    )
+
+    def _classify_volatility(
+        self,
+        title: str,
+        rel_path: str,
+        domain: str,
+        body: str,
+        today: date | None = None,
+    ) -> dict[str, str]:
+        """Classify volatility (low/medium/high) for newly ingested Knowledge notes via LLM with multi-signal fallback."""
+        ref_day = today or date.today()
+        level: str | None = None
+
+        if self._llm is not None:
+            prompt = (
+                "Classify the temporal volatility of this knowledge note as exactly one of: low, medium, high.\n"
+                "- high: live pricing, SaaS tiers/quotas, fast-moving AI model releases/benchmarks, "
+                "market/crypto news, or active personal career/branding context.\n"
+                "- medium: evolving software tools/APIs/frameworks, platform algorithms, regulations/tax rules, "
+                "industry strategies, or applied courses tied to current tooling.\n"
+                "- low: timeless math/statistics/economics theory, classic books, or evergreen mental models.\n"
+                'Respond ONLY with valid JSON: {"volatility": "low"|"medium"|"high"}.\n\n'
+                f"Title: {title}\nPath: {rel_path}\nDomain: {domain}\nExcerpt:\n{body[:1200]}"
+            )
+            try:
+                raw = self._llm.generate(prompt)
+                m = re.search(r"\{.*?\}", raw, flags=re.DOTALL)
+                if m:
+                    parsed = json.loads(m.group(0))
+                    cand = str(parsed.get("volatility") or "").strip().lower()
+                    if cand in ("low", "medium", "high"):
+                        level = cand
+            except Exception as exc:
+                logger.debug("LLM volatility classification failed for %s (%s); using heuristic fallback.", rel_path, exc)
+
+        if level is None:
+            text = f"{title}\n{body[:3000]}"
+            has_url = bool(self._VOLATILE_URL_RE.search(text))
+            high_hits = {m.group(0).lower() for m in self._HIGH_SIGNAL_RE.finditer(text)}
+            med_hits = {m.group(0).lower() for m in self._MEDIUM_SIGNAL_RE.finditer(text)}
+            in_high_decay_folder = any(rel_path.startswith(prefix) for prefix in self._HIGH_DECAY_FOLDERS)
+
+            if (has_url and high_hits) or (len(high_hits) >= 2 and len(med_hits) >= 2):
+                level = "high"
+            elif has_url or len(high_hits) >= 1 or len(med_hits) >= 2 or (in_high_decay_folder and len(med_hits) >= 1):
+                level = "medium"
+            else:
+                level = "low"
+
+        if level == "high":
+            return {
+                "volatility": "high",
+                "verification_status": "unverified",
+                "data_review": (ref_day + timedelta(days=30)).isoformat(),
+            }
+        if level == "medium":
+            return {
+                "volatility": "medium",
+                "verification_status": "unverified",
+                "data_review": (ref_day + timedelta(days=180)).isoformat(),
+            }
+        return {"volatility": "low"}
 
     @classmethod
     def _extract_inline_structural_tags(cls, content: str) -> list[str]:

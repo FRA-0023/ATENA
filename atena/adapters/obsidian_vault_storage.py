@@ -468,7 +468,9 @@ class ObsidianVaultStorage:
                     file_path.stem in self.EXCLUDED_HUB_STEMS or rel_path == "Knowledge/log.md"
                 ):
                     continue
-                if exclude_categories and "Knowledge/Categories" in rel_path:
+                if exclude_categories and (
+                    "Knowledge/Categories" in rel_path or "Knowledge/Topics" in rel_path
+                ):
                     continue
                 paths.append(file_path)
         return paths

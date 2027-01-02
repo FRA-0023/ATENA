@@ -237,14 +237,18 @@ def main() -> None:
                         llm_provider=llm,
                     )
                     if report.body_changed_paths:
-                        rel_counts = related_service.recalculate_for_paths(report.body_changed_paths)
-                        logger.info(
-                            "Related links refreshed for %d body-changed notes: %d updated, %d skipped, %d errors.",
-                            len(report.body_changed_paths),
-                            rel_counts["updated"],
-                            rel_counts["skipped"],
-                            rel_counts["errors"],
-                        )
+                        eligible_paths = [
+                            p for p in report.body_changed_paths if "Knowledge/Topics" not in Path(p).as_posix()
+                        ]
+                        if eligible_paths:
+                            rel_counts = related_service.recalculate_for_paths(eligible_paths)
+                            logger.info(
+                                "Related links refreshed for %d body-changed notes: %d updated, %d skipped, %d errors.",
+                                len(eligible_paths),
+                                rel_counts["updated"],
+                                rel_counts["skipped"],
+                                rel_counts["errors"],
+                            )
                     _run_daily_health_maintenance(vault_dir, data_dir, related_service=related_service)
         finally:
             _prune_old_backups(data_dir, keep=3)
