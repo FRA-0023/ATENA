@@ -284,7 +284,7 @@ class LinterService:
             if (
                 "Knowledge/Categories" in rel_path
                 or "Knowledge/Topics" in rel_path
-                or stem in ("Home", "000_Hub_Semantico", "Vault_Health_Report")
+                or stem in ("Home", "000_Hub_Semantico", "Vault_Health_Report", "log")
             ):
                 continue
 

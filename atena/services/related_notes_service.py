@@ -385,7 +385,8 @@ class RelatedNotesService:
             return None
         stem_to_path = {path.stem: path for path, _cats, _w in id_to_note.values()}
         try:
-            src_body = src_entry[0].read_text(encoding="utf-8", errors="ignore")[:900]
+            raw_src = src_entry[0].read_text(encoding="utf-8", errors="ignore")
+            src_body = frontmatter.loads(raw_src).content.strip()[:900]
         except OSError:
             return None
 
@@ -396,7 +397,8 @@ class RelatedNotesService:
             snippet = ""
             if c_path is not None:
                 try:
-                    snippet = c_path.read_text(encoding="utf-8", errors="ignore")[:350]
+                    raw_cand = c_path.read_text(encoding="utf-8", errors="ignore")
+                    snippet = frontmatter.loads(raw_cand).content.strip()[:450]
                 except OSError:
                     snippet = ""
             valid_indices[str(idx)] = stem
