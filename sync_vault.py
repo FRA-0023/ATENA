@@ -133,26 +133,45 @@ def _prune_old_backups(data_dir: Path, keep: int = 3) -> None:
             logger.warning("Failed to remove old backup %s: %s", old.name, exc)
 
 
-def _run_daily_freshness_audit(vault_dir: str, data_dir: Path) -> None:
-    """Run LinterService once per day inside the existing sync task and log freshness alerts."""
+def _run_daily_health_maintenance(
+    vault_dir: str,
+    data_dir: Path,
+    related_service: RelatedNotesService | None = None,
+) -> None:
+    """Run LinterService once per day inside sync, auto-healing deterministic issues before saving the report."""
     stamp_path = data_dir / "last_freshness_audit.txt"
     today_iso = date.today().isoformat()
     if stamp_path.exists() and stamp_path.read_text(encoding="utf-8").strip() == today_iso:
         return
 
     linter = LinterService(vault_dir=vault_dir)
-    lint_report = linter.run_audit()
-    report_path = linter.save_report(lint_report)
+    initial_report = linter.run_audit(min_dangling_citations=3)
+    heal_summary = linter.heal(
+        report=initial_report,
+        related_notes_service=related_service,
+        topic_hub_threshold=10,
+    )
+    if heal_summary.topic_hubs_created or heal_summary.orphans_linked:
+        logger.info(
+            "Active vault healing applied: %d topic hubs created, %d/%d orphan notes linked.",
+            len(heal_summary.topic_hubs_created),
+            heal_summary.orphans_linked,
+            heal_summary.orphans_attempted,
+        )
+
+    final_report = linter.run_audit(min_dangling_citations=3)
+    report_path = linter.save_report(final_report)
     stamp_path.write_text(today_iso, encoding="utf-8")
 
-    if lint_report.freshness_issues:
-        for fi in lint_report.freshness_issues:
+    if final_report.freshness_issues:
+        for fi in final_report.freshness_issues:
             logger.warning("Freshness alert [%s] %s: %s", fi.volatility, fi.file_name, fi.issue)
     logger.info(
-        "Daily freshness audit saved to %s (%d freshness issues, %d decision issues).",
+        "Daily health maintenance saved to %s (%d freshness issues, %d decision issues, %d orphans).",
         report_path,
-        len(lint_report.freshness_issues),
-        len(lint_report.decision_issues),
+        len(final_report.freshness_issues),
+        len(final_report.decision_issues),
+        len(final_report.orphan_notes),
     )
 
 
@@ -191,17 +210,23 @@ def main() -> None:
         logger.info("Initializing sync_vault (loading Ollama and ChromaDB)...")
         report = None
         try:
-            with OllamaManager():
-                logger.info("OllamaManager ready, starting VaultSyncService.")
-                service = VaultSyncService(
-                    vault_dir=vault_dir,
-                    manifest=manifest,
-                    embeddings=embeddings,
-                    cluster_index=cluster_index,
-                    llm=llm,
-                )
-                report = service.sync_vault()
-                if report.body_changed_paths:
+            with OllamaManager() as ollama:
+                if not ollama.is_ready:
+                    logger.warning(
+                        "Skipping embedding sync because Ollama is not ready (%s).",
+                        ollama.skip_reason,
+                    )
+                    _run_daily_health_maintenance(vault_dir, data_dir, related_service=None)
+                else:
+                    logger.info("OllamaManager ready, starting VaultSyncService.")
+                    service = VaultSyncService(
+                        vault_dir=vault_dir,
+                        manifest=manifest,
+                        embeddings=embeddings,
+                        cluster_index=cluster_index,
+                        llm=llm,
+                    )
+                    report = service.sync_vault()
                     related_service = RelatedNotesService(
                         vault_dir=vault_dir,
                         cluster_index=cluster_index,
@@ -211,17 +236,18 @@ def main() -> None:
                         min_score=float(config.get("min_similarity_score", 0.58)),
                         llm_provider=llm,
                     )
-                    rel_counts = related_service.recalculate_for_paths(report.body_changed_paths)
-                    logger.info(
-                        "Related links refreshed for %d body-changed notes: %d updated, %d skipped, %d errors.",
-                        len(report.body_changed_paths),
-                        rel_counts["updated"],
-                        rel_counts["skipped"],
-                        rel_counts["errors"],
-                    )
+                    if report.body_changed_paths:
+                        rel_counts = related_service.recalculate_for_paths(report.body_changed_paths)
+                        logger.info(
+                            "Related links refreshed for %d body-changed notes: %d updated, %d skipped, %d errors.",
+                            len(report.body_changed_paths),
+                            rel_counts["updated"],
+                            rel_counts["skipped"],
+                            rel_counts["errors"],
+                        )
+                    _run_daily_health_maintenance(vault_dir, data_dir, related_service=related_service)
         finally:
             _prune_old_backups(data_dir, keep=3)
-            _run_daily_freshness_audit(vault_dir, data_dir)
 
         if report is not None:
             print(

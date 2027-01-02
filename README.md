@@ -126,7 +126,7 @@ GEMINI_API_KEY=your_api_key
 
 Optional external Notion pre-sync can be enabled by setting `OBSIDIAN_CONNECTOR_DIR` (and optionally `NOTION_SYNC_TARGET_DIR`) in `.env`; when unset, `sync_vault.py` runs purely against the local Markdown vault.
 
-Local embeddings require [Ollama](https://ollama.com/) with `bge-m3` pulled (`ollama pull bge-m3`). [`OllamaLifecycle`](atena/adapters/ollama_lifecycle.py) manages on-demand startup and teardown automatically during batch operations.
+Local embeddings require [Ollama](https://ollama.com/) with `bge-m3` pulled (`ollama pull bge-m3`). [`OllamaLifecycle`](atena/adapters/ollama_lifecycle.py) manages on-demand startup and teardown automatically during batch operations, and skips startup when free RAM falls below `ollama_min_free_ram_gb` (default 2.5 GB) so embedding steps never hang on retries.
 
 ---
 
@@ -149,6 +149,9 @@ python atena_cli.py post-mortem "Vector Collection Schema" --outcome "..." --lea
 
 # Audit vault structural health
 python atena_cli.py lint --json
+
+# Audit and auto-heal: create Topic Hubs for frequent dangling wikilinks and link orphan notes
+python atena_cli.py lint --fix [--min-citations 3 --hub-threshold 10]
 
 # Analyze operational friction against Decision Ledger and Vault
 python atena_cli.py reflect "Slow retrieval on long university notes"

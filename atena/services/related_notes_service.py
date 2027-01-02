@@ -27,7 +27,7 @@ DEFAULT_MAX_PER_SERIES: int = 2
 DEFAULT_RELATIVE_GAP: float = 0.12
 
 EXCLUDED_STEMS: frozenset[str] = frozenset({"000_Hub_Semantico", "Home"})
-EXCLUDED_SUBPATHS: frozenset[str] = frozenset({"Knowledge/Categories"})
+EXCLUDED_SUBPATHS: frozenset[str] = frozenset({"Knowledge/Categories", "Knowledge/Topics"})
 
 
 def _series_key(stem: str) -> str:

@@ -15,9 +15,13 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from atena.adapters.logger import get_logger
 from atena.config import load_config
 
+logger = get_logger("OllamaLifecycle")
+
 _OLLAMA_URL = "http://localhost:11434"
+DEFAULT_MIN_FREE_RAM_GB: float = 2.5
 
 if sys.platform == "win32":
     import ctypes
@@ -58,6 +62,30 @@ if sys.platform == "win32":
             ("PeakJobMemoryLimit", ctypes.c_size_t),
         ]
 
+    class MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", wintypes.DWORD),
+            ("dwMemoryLoad", wintypes.DWORD),
+            ("ullTotalPhys", ctypes.c_uint64),
+            ("ullAvailPhys", ctypes.c_uint64),
+            ("ullTotalPageFile", ctypes.c_uint64),
+            ("ullAvailPageFile", ctypes.c_uint64),
+            ("ullTotalVirtual", ctypes.c_uint64),
+            ("ullAvailVirtual", ctypes.c_uint64),
+            ("ullAvailExtendedVirtual", ctypes.c_uint64),
+        ]
+
+    def get_available_ram_gb() -> float | None:
+        """Return currently available physical RAM in GiB via Win32 GlobalMemoryStatusEx."""
+        try:
+            stat = MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return stat.ullAvailPhys / (1024**3)
+        except Exception:
+            pass
+        return None
+
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
     JobObjectExtendedLimitInformation = 9
 
@@ -94,6 +122,17 @@ else:
 
     def _assign_process_to_job(job_handle: int, proc: subprocess.Popen) -> bool:
         return False
+
+    def get_available_ram_gb() -> float | None:
+        try:
+            with open("/proc/meminfo", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("MemAvailable:"):
+                        kb = int(line.split()[1])
+                        return kb / (1024**2)
+        except Exception:
+            pass
+        return None
 
 
 def is_ollama_running(url: str = _OLLAMA_URL, timeout: float = 2.0) -> bool:
@@ -154,18 +193,53 @@ def stop_ollama(proc: subprocess.Popen | None, job_handle: int | None = None) ->
 
 
 class OllamaManager:
-    """Context manager ensuring Ollama is online for the scope and closed if started by this instance."""
+    """Context manager ensuring Ollama is online when RAM allows and closed if started by this instance."""
 
-    def __init__(self, timeout_seconds: float = 30.0) -> None:
+    def __init__(
+        self,
+        timeout_seconds: float = 30.0,
+        min_free_ram_gb: float | None = None,
+    ) -> None:
         self._timeout_seconds = timeout_seconds
+        if min_free_ram_gb is None:
+            config = load_config()
+            self._min_free_ram_gb = float(config.get("ollama_min_free_ram_gb", DEFAULT_MIN_FREE_RAM_GB))
+        else:
+            self._min_free_ram_gb = float(min_free_ram_gb)
         self._proc: subprocess.Popen | None = None
         self._job_handle: int | None = None
         self._started_here: bool = False
+        self._ready: bool = False
+        self._skip_reason: str | None = None
+
+    @property
+    def is_ready(self) -> bool:
+        return self._ready
+
+    @property
+    def skip_reason(self) -> str | None:
+        return self._skip_reason
 
     def __enter__(self) -> OllamaManager:
-        if not is_ollama_running():
-            self._proc, self._job_handle = start_ollama(self._timeout_seconds)
-            self._started_here = self._proc is not None
+        if is_ollama_running():
+            self._ready = True
+            return self
+
+        avail_gb = get_available_ram_gb()
+        if avail_gb is not None and avail_gb < self._min_free_ram_gb:
+            self._ready = False
+            self._skip_reason = (
+                f"Insufficient free RAM ({avail_gb:.2f} GB available < {self._min_free_ram_gb:.2f} GB required)"
+            )
+            logger.warning("Skipping Ollama startup: %s.", self._skip_reason)
+            return self
+
+        self._proc, self._job_handle = start_ollama(self._timeout_seconds)
+        self._started_here = self._proc is not None
+        self._ready = self._started_here
+        if not self._ready:
+            self._skip_reason = "Ollama process failed to start or become reachable within timeout."
+            logger.warning("Ollama unavailable: %s", self._skip_reason)
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:

@@ -259,20 +259,72 @@ def cmd_post_mortem(
     print(json.dumps(res, ensure_ascii=False, indent=2) if as_json else f"Post-mortem recorded on [[{res['filename']}]].")
 
 
-def cmd_lint(as_json: bool = False) -> None:
-    _config, vault_dir, _emb, _idx, _storage = get_components()
+def cmd_lint(
+    as_json: bool = False,
+    fix: bool = False,
+    min_citations: int = 3,
+    hub_threshold: int = 10,
+) -> None:
+    config, vault_dir, embeddings, cluster_index, _storage = get_components()
     linter = LinterService(vault_dir=vault_dir)
-    report = linter.run_audit()
+    heal_dict: dict[str, Any] | None = None
+
+    if fix:
+        initial_report = linter.run_audit(min_dangling_citations=min_citations)
+        related_service = None
+        if initial_report.orphan_note_paths:
+            from atena.adapters.json_state_manifest import JsonStateManifest
+            from atena.services.related_notes_service import RelatedNotesService
+
+            chroma_dir = config["chroma_dir"]
+            manifest = JsonStateManifest(str(Path(chroma_dir).parent / "manifest.json"))
+            with OllamaManager() as ollama:
+                if ollama.is_ready:
+                    related_service = RelatedNotesService(
+                        vault_dir=vault_dir,
+                        cluster_index=cluster_index,
+                        embeddings=embeddings,
+                        manifest=manifest,
+                        max_related=int(config.get("max_related", 5)),
+                        min_score=float(config.get("min_similarity_score", 0.58)),
+                    )
+                heal_summary = linter.heal(
+                    report=initial_report,
+                    related_notes_service=related_service,
+                    topic_hub_threshold=hub_threshold,
+                )
+                ollama_skip = ollama.skip_reason
+        else:
+            heal_summary = linter.heal(
+                report=initial_report,
+                related_notes_service=None,
+                topic_hub_threshold=hub_threshold,
+            )
+            ollama_skip = None
+        heal_dict = {
+            "topic_hubs_created": heal_summary.topic_hubs_created,
+            "orphans_attempted": heal_summary.orphans_attempted,
+            "orphans_linked": heal_summary.orphans_linked,
+            "orphans_skipped": heal_summary.orphans_skipped,
+            "errors": heal_summary.errors,
+        }
+        if ollama_skip:
+            heal_dict["ollama_skipped_reason"] = ollama_skip
+
+    report = linter.run_audit(min_dangling_citations=min_citations)
     report_path = linter.save_report(report)
 
-    res = {
+    res: dict[str, Any] = {
         "total_notes": report.total_notes_scanned,
         "dangling_links_count": len(report.dangling_links),
         "top_dangling": [{"target": d.target, "count": d.count} for d in report.dangling_links[:5]],
         "decision_issues_count": len(report.decision_issues),
+        "freshness_issues_count": len(report.freshness_issues),
         "orphan_notes_count": len(report.orphan_notes),
         "report_file": str(report_path.relative_to(Path(vault_dir))),
     }
+    if heal_dict is not None:
+        res["healed"] = heal_dict
     print(json.dumps(res, ensure_ascii=False, indent=2) if as_json else report.format_markdown())
 
 
@@ -370,6 +422,9 @@ def main() -> None:
     p_pm.add_argument("--json", action="store_true", help="JSON output")
 
     p_lint = subparsers.add_parser("lint", help="Run structural and semantic Vault health audit")
+    p_lint.add_argument("--fix", action="store_true", help="Auto-heal frequent topic hubs and orphan notes")
+    p_lint.add_argument("--min-citations", type=int, default=3, help="Minimum citations to report dangling links")
+    p_lint.add_argument("--hub-threshold", type=int, default=10, help="Minimum citations to auto-create a Topic Hub")
     p_lint.add_argument("--json", action="store_true", help="JSON output")
 
     p_reflect = subparsers.add_parser("reflect", help="Analyze operational friction against Decision Ledger and Vault")
@@ -431,7 +486,12 @@ def main() -> None:
             as_json=args.json,
         )
     elif args.command == "lint":
-        cmd_lint(as_json=args.json)
+        cmd_lint(
+            as_json=args.json,
+            fix=args.fix,
+            min_citations=args.min_citations,
+            hub_threshold=args.hub_threshold,
+        )
     elif args.command == "reflect":
         cmd_reflect(friction=args.friction, save=args.save, title=args.title, as_json=args.json)
     elif args.command == "infer-relations":

@@ -19,6 +19,7 @@ import frontmatter
 from atena.adapters.logger import get_logger
 from atena.adapters.obsidian_vault_storage import ObsidianVaultStorage
 from atena.domain.ports import VaultStorage
+from atena.services.taxonomy_service import CONTROLLED_DOMAINS
 
 logger = get_logger("LinterService")
 
@@ -61,6 +62,22 @@ class FreshnessCandidate:
     signals: list[str] = field(default_factory=list)
 
 
+@dataclass
+class DuplicateFolderIssue:
+    folder: str
+    canonical: str
+    reason: str
+
+
+@dataclass
+class HealSummary:
+    topic_hubs_created: list[str] = field(default_factory=list)
+    orphans_attempted: int = 0
+    orphans_linked: int = 0
+    orphans_skipped: int = 0
+    errors: int = 0
+
+
 _VOLATILE_SOURCE_RE = re.compile(
     r"(https?://(?:www\.)?(?:vercel|stripe|openai|anthropic|ai\.google\.dev|deepseek|"
     r"cloudflare|oracle|supabase|neon|sentry|posthog|agenziaentrate|inps|eur-lex|"
@@ -68,9 +85,15 @@ _VOLATILE_SOURCE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*]')
 
-def evaluate_freshness_warning(post: frontmatter.Post, today: date | None = None) -> tuple[str, str, str | None] | None:
-    """Return (volatility, message, review_iso) when a tagged note is overdue, due soon, or unverified."""
+
+def evaluate_freshness_warning(
+    post: frontmatter.Post,
+    today: date | None = None,
+    include_due_soon: bool = False,
+) -> tuple[str, str, str | None] | None:
+    """Return (volatility, message, review_iso) when a tagged note is overdue, due today, or unverified."""
     volatility = str(post.get("volatility") or "").strip().lower()
     if volatility not in ("high", "medium"):
         return None
@@ -91,7 +114,7 @@ def evaluate_freshness_warning(post: frontmatter.Post, today: date | None = None
         return (volatility, f"OVERDUE by {abs(days_left)} day(s) (review date: {rev_iso}).", rev_iso)
     if days_left == 0:
         return (volatility, f"DUE TODAY ({rev_iso}): verify against primary sources.", rev_iso)
-    if days_left is not None and days_left <= 7:
+    if include_due_soon and days_left is not None and days_left <= 7:
         return (volatility, f"DUE SOON in {days_left} day(s) ({rev_iso}).", rev_iso)
     if volatility == "high" and ver_status == "unverified":
         due_txt = f" (review by {rev_iso})" if rev_iso else ""
@@ -106,7 +129,9 @@ class LintReport:
     decision_issues: list[DecisionIssue] = field(default_factory=list)
     freshness_issues: list[FreshnessIssue] = field(default_factory=list)
     freshness_candidates: list[FreshnessCandidate] = field(default_factory=list)
+    duplicate_folders: list[DuplicateFolderIssue] = field(default_factory=list)
     orphan_notes: list[str] = field(default_factory=list)
+    orphan_note_paths: list[Path] = field(default_factory=list)
     consolidation_candidates: list[ConsolidationCandidate] = field(default_factory=list)
     implicit_decisions: list[str] = field(default_factory=list)
     timestamp: str = field(default_factory=lambda: datetime.now().isoformat())
@@ -184,6 +209,20 @@ class LintReport:
             for orphan in self.orphan_notes[:25]:
                 lines.append(f"- `{orphan}`")
 
+        lines.extend(
+            [
+                "",
+                "---",
+                "",
+                f"## 5. Duplicate Knowledge Folders ({len(self.duplicate_folders)})",
+            ]
+        )
+        if not self.duplicate_folders:
+            lines.append("*No duplicate or alias knowledge folders detected.*")
+        else:
+            for df in self.duplicate_folders:
+                lines.append(f"- **`Knowledge/{df.folder}/`** -> **`Knowledge/{df.canonical}/`** ({df.reason})")
+
         return "\n".join(lines) + "\n"
 
 
@@ -194,16 +233,20 @@ class LinterService:
         self._vault_dir = Path(vault_dir)
         self._vault_storage = vault_storage or ObsidianVaultStorage(str(self._vault_dir))
 
-    def run_audit(self) -> LintReport:
+    def run_audit(self, min_dangling_citations: int = 1) -> LintReport:
         report = LintReport()
         if not self._vault_dir.exists():
             return report
 
         existing_stems: set[str] = set()
+        existing_rel_paths: dict[str, str] = {}
         notes_data: list[tuple[Path, str, frontmatter.Post]] = []
 
         for p in self._vault_storage.iter_note_paths(exclude_hubs=False, exclude_categories=False):
-            existing_stems.add(p.stem.lower())
+            stem_low = p.stem.lower()
+            existing_stems.add(stem_low)
+            rel_no_ext = p.relative_to(self._vault_dir).with_suffix("").as_posix().lower()
+            existing_rel_paths[rel_no_ext] = stem_low
             try:
                 post, _ = self._vault_storage.read_post(p)
                 notes_data.append((p, p.stem, post))
@@ -219,7 +262,11 @@ class LinterService:
 
         for path, stem, post in notes_data:
             rel_path = path.relative_to(self._vault_dir).as_posix()
-            if "Knowledge/Categories" in rel_path or stem in ("Home", "000_Hub_Semantico", "Vault_Health_Report"):
+            if (
+                "Knowledge/Categories" in rel_path
+                or "Knowledge/Topics" in rel_path
+                or stem in ("Home", "000_Hub_Semantico", "Vault_Health_Report")
+            ):
                 continue
 
             # Extract all wikilinks from body and relational frontmatter fields
@@ -245,17 +292,24 @@ class LinterService:
 
             outbound_counts[stem.lower()] = len(links)
             for target in links:
-                t_low = target.lower()
+                t_low = target.lower().strip("/")
                 if t_low in existing_stems:
                     inbound_counts[t_low] = inbound_counts.get(t_low, 0) + 1
+                elif t_low in existing_rel_paths:
+                    resolved = existing_rel_paths[t_low]
+                    inbound_counts[resolved] = inbound_counts.get(resolved, 0) + 1
+                elif "/" in t_low and t_low.rsplit("/", 1)[-1] in existing_stems:
+                    resolved = t_low.rsplit("/", 1)[-1]
+                    inbound_counts[resolved] = inbound_counts.get(resolved, 0) + 1
                 else:
                     dangling_map.setdefault(target, set()).add(stem)
 
-            # Audit Decision Ledger notes
+            # Restrict Decision Ledger checks to explicit tags or the Knowledge/Decisions folder
             tags: Any = post.get("tags") or []
             if isinstance(tags, str):
                 tags = [tags]
-            if "decision" in tags or "Decisions" in rel_path:
+            in_decisions_dir = rel_path.startswith("Knowledge/Decisions/") or "/Decisions/" in rel_path
+            if "decision" in tags or in_decisions_dir:
                 state = post.get("decision_state") or post.get("stato_decisione") or "active"
                 if state in ("active", "attiva", "under-review", "sotto-review"):
                     rev_raw = post.get("review_date") or post.get("data_review")
@@ -295,7 +349,7 @@ class LinterService:
                 )
             elif not post.get("volatility") and any(
                 rel_path.startswith(f"Knowledge/{f}/")
-                for f in ("Agents", "Business Strategy", "Business & Strategy", "Career", "Projects", "Decisions")
+                for f in ("Agents", "Business & Strategy", "Career", "Projects", "Decisions")
             ):
                 hits = sorted({m.group(1).lower() for m in _VOLATILE_SOURCE_RE.finditer(post.content)})
                 if hits:
@@ -304,20 +358,114 @@ class LinterService:
                     )
 
         for target, refs in dangling_map.items():
-            report.dangling_links.append(
-                DanglingLink(target=target, referenced_in=sorted(refs), count=len(refs))
-            )
+            if len(refs) >= min_dangling_citations:
+                report.dangling_links.append(
+                    DanglingLink(target=target, referenced_in=sorted(refs), count=len(refs))
+                )
         report.dangling_links.sort(key=lambda x: x.count, reverse=True)
 
         for path, stem, _post in notes_data:
             low = stem.lower()
             rel_path = path.relative_to(self._vault_dir).as_posix()
-            if "Knowledge/Categories" in rel_path or stem in ("Home", "000_Hub_Semantico", "Vault_Health_Report", "log"):
+            if (
+                "Knowledge/Categories" in rel_path
+                or "Knowledge/Topics" in rel_path
+                or stem in ("Home", "000_Hub_Semantico", "Vault_Health_Report", "log")
+            ):
                 continue
             if outbound_counts.get(low, 0) == 0 and inbound_counts.get(low, 0) == 0:
                 report.orphan_notes.append(stem)
+                report.orphan_note_paths.append(path)
+
+        knowledge_dir = self._vault_dir / "Knowledge"
+        if knowledge_dir.is_dir():
+            report.duplicate_folders = self._detect_duplicate_folders(knowledge_dir)
 
         return report
+
+    def heal(
+        self,
+        report: LintReport | None = None,
+        related_notes_service: Any | None = None,
+        topic_hub_threshold: int = 10,
+        dry_run: bool = False,
+    ) -> HealSummary:
+        """Apply safe deterministic fixes: create MOC topic hubs for frequent stubs and link orphan notes."""
+        audit = report or self.run_audit()
+        summary = HealSummary()
+
+        topics_dir = self._vault_dir / "Knowledge" / "Topics"
+        today_iso = date.today().isoformat()
+
+        for stub in audit.dangling_links:
+            if stub.count < topic_hub_threshold:
+                continue
+            target = stub.target.strip()
+            if not target or _INVALID_FILENAME_RE.search(target):
+                continue
+            hub_path = topics_dir / f"{target}.md"
+            if hub_path.exists():
+                continue
+
+            if not dry_run:
+                topics_dir.mkdir(parents=True, exist_ok=True)
+                lines = [
+                    "---",
+                    "type: topic_hub",
+                    "auto_generated: true",
+                    f"created: '{today_iso}'",
+                    "tags:",
+                    "  - topic-hub",
+                    "---",
+                    "",
+                    f"# {target}",
+                    "",
+                    f"Indice automatico per le note che referenziano `[[{target}]]`.",
+                    "",
+                    "## Note collegate",
+                    *[f"- [[{ref}]]" for ref in stub.referenced_in],
+                    "",
+                ]
+                hub_path.write_text("\n".join(lines), encoding="utf-8")
+            summary.topic_hubs_created.append(target)
+
+        if related_notes_service is not None and audit.orphan_note_paths:
+            summary.orphans_attempted = len(audit.orphan_note_paths)
+            if not dry_run:
+                rel_counts = related_notes_service.recalculate_for_paths(audit.orphan_note_paths)
+                summary.orphans_linked = int(rel_counts.get("updated", 0))
+                summary.orphans_skipped = int(rel_counts.get("skipped", 0))
+                summary.errors = int(rel_counts.get("errors", 0))
+
+        return summary
+
+    @staticmethod
+    def _detect_duplicate_folders(knowledge_dir: Path) -> list[DuplicateFolderIssue]:
+        """Flag Knowledge/ subfolders that collide after stripping '&', casing, and extra spaces."""
+        issues: list[DuplicateFolderIssue] = []
+        folders = sorted(p.name for p in knowledge_dir.iterdir() if p.is_dir())
+        canonical_domains = set(CONTROLLED_DOMAINS)
+
+        by_norm: dict[str, list[str]] = {}
+        for name in folders:
+            norm = re.sub(r"[\s&]+", " ", name.lower()).strip()
+            by_norm.setdefault(norm, []).append(name)
+
+        for group in by_norm.values():
+            if len(group) < 2:
+                continue
+            canonical = next((n for n in group if n in canonical_domains), group[0])
+            for name in group:
+                if name != canonical:
+                    issues.append(
+                        DuplicateFolderIssue(
+                            folder=name,
+                            canonical=canonical,
+                            reason="name collision after normalization",
+                        )
+                    )
+
+        return issues
 
     def save_report(self, report: LintReport) -> Path:
         out_path = self._vault_dir / "Knowledge" / "Vault_Health_Report.md"
